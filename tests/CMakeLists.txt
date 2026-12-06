@@ -14,3 +14,9 @@ if (WIN32)
         COMMAND_EXPAND_LISTS
     )
 endif()
+
+# The color pipeline on the GPU (the target is in src/CMakeLists.txt); it needs
+# OpenColorIO. The DLLs it uses are the ones next to the application.
+if (QUICKEDIT_OCIO)
+    add_test(NAME ColorPipelineTests COMMAND QuickEditColorTests)
+endif()

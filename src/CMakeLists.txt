@@ -261,6 +261,36 @@ if (MSVC)
     target_link_options(QuickEdit PRIVATE "$<$<CONFIG:Release>:/DEBUG;/OPT:REF;/OPT:ICF>")
 endif()
 
+# Tests of the color pipeline on the GPU (tests/ColorPipelineTests.cpp), here
+# where the shader headers are generated: the compositor without a window.
+if (BUILD_TESTING OR NOT DEFINED BUILD_TESTING)
+    add_executable(QuickEditColorTests
+        ${CMAKE_SOURCE_DIR}/tests/ColorPipelineTests.cpp
+        render/Compositor.cpp
+        render/FontLibrary.cpp
+        render/ShaderCompiler.cpp
+        render/TextLayout.cpp
+        vkutils/Buffer.cpp
+        vkutils/CommandPool.cpp
+        vkutils/ComputeShader.cpp
+        vkutils/DescriptorPool.cpp
+        vkutils/Device.cpp
+        vkutils/Image.cpp
+        vkutils/Instance.cpp
+        vkutils/PipelineCache.cpp
+        vkutils/util.cpp
+        ${GENERATED_SHADER_HEADERS}
+    )
+
+    target_include_directories(QuickEditColorTests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shader ${CMAKE_CURRENT_BINARY_DIR} ${CMAKE_BINARY_DIR})
+    target_link_libraries(QuickEditColorTests PRIVATE QuickEditCore QuickEditMedia SDL3::SDL3 Vulkan::Vulkan imgui ${SHADERC_LIBRARY}
+        FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil)
+
+    if (MSVC)
+        target_compile_options(QuickEditColorTests PRIVATE /utf-8)
+    endif()
+endif()
+
 # Licenses of the libraries in the packages.
 set(QUICKEDIT_LICENSE_DIR "licenses")
 

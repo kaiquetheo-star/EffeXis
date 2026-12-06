@@ -278,6 +278,7 @@ Compositor::~Compositor()
     vkDestroyDescriptorSetLayout(device, _lutSetLayout, nullptr);
     vkDestroyPipelineLayout(device, _effectPipelineLayout, nullptr);
     vkDestroyPipeline(device, _transformPipeline, nullptr);
+    vkDestroyPipeline(device, _nodeColorPipeline, nullptr);
     vkDestroyPipelineLayout(device, _transformPipelineLayout, nullptr);
     vkDestroyDescriptorSetLayout(device, _transformSetLayout, nullptr);
 
@@ -419,7 +420,10 @@ void Compositor::createPipelines(const GPU::PipelineCache& pipelineCache)
         pipelineLayoutInfo.pPushConstantRanges = &pushConstants;
         VK_THROW_IF_FAILED(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &_lutPipelineLayout));
 
-        _lutPipeline = createPipeline(pipelineCache, _lutPipelineLayout, effect_vert, effect_vert_size, effect_lut_frag, effect_lut_frag_size, false);
+        // The color stages (the nodes, the transforms) keep 16 bit float
+        // between them: 8 bits would band the PQ and the log working spaces.
+        _lutPipeline = createPipeline(pipelineCache, _lutPipelineLayout, effect_vert, effect_vert_size, effect_lut_frag, effect_lut_frag_size, false, 0, BufferFormat);
+        _nodeColorPipeline = createPipeline(pipelineCache, _effectPipelineLayout, effect_vert, effect_vert_size, effect_color_frag, effect_color_frag_size, false, 0, BufferFormat);
     }
 
     // The color space and gamma transform of the chain (OB-COLOR-009, phase
@@ -443,7 +447,7 @@ void Compositor::createPipelines(const GPU::PipelineCache& pipelineCache)
         pipelineLayoutInfo.pPushConstantRanges = &pushConstants;
         VK_THROW_IF_FAILED(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &_transformPipelineLayout));
 
-        _transformPipeline = createPipeline(pipelineCache, _transformPipelineLayout, effect_vert, effect_vert_size, effect_color_space_frag, effect_color_space_frag_size, false);
+        _transformPipeline = createPipeline(pipelineCache, _transformPipelineLayout, effect_vert, effect_vert_size, effect_color_space_frag, effect_color_space_frag_size, false, 0, BufferFormat);
     }
 
     // Shaders of the user: generators (parameters only), transitions (the
@@ -654,10 +658,14 @@ void Compositor::beginFrame()
 }
 
 
-GPU::Image* Compositor::passTarget(uint32_t width, uint32_t height)
+GPU::Image* Compositor::passTarget(uint32_t width, uint32_t height, VkFormat format)
 {
+    if (format == VK_FORMAT_UNDEFINED) {
+        format = OutputFormat;
+    }
+
     for (PassTarget& target : _passTargets) {
-        if (!target.used && target.image->width() == width && target.image->height() == height) {
+        if (!target.used && target.image->width() == width && target.image->height() == height && target.image->format() == format) {
             target.used = true;
             return target.image.get();
         }
@@ -670,7 +678,7 @@ GPU::Image* Compositor::passTarget(uint32_t width, uint32_t height)
 
     PassTarget& target = _passTargets.emplace_back();
     target.image = std::make_unique<GPU::Image>("Effect pass", _device,
-        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, OutputFormat, width, height);
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, format, width, height);
     target.used = true;
 
     return target.image.get();
@@ -721,7 +729,7 @@ const GPU::Image* Compositor::cmdApplyNode(VkCommandBuffer commandBuffer, const 
         const VkDescriptorSet set = allocateSet(_layerSetLayout);
 
         if (set) {
-            GPU::Image* target = passTarget(width, height);
+            GPU::Image* target = passTarget(width, height, BufferFormat);
 
             const VkDescriptorImageInfo imageInfo = { _sampler, source->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
             VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
@@ -734,14 +742,7 @@ const GPU::Image* Compositor::cmdApplyNode(VkCommandBuffer commandBuffer, const 
 
             cmdBeginPass(commandBuffer, target, false);
 
-            VkPipeline pipeline = VK_NULL_HANDLE;
-            const auto found = _effectPipelines.find(VideoEffectType::ColorCorrection);
-
-            if (found != _effectPipelines.end()) {
-                pipeline = found->second;
-            }
-
-            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, _nodeColorPipeline);
             vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, _effectPipelineLayout, 0, 1, &set, 0, nullptr);
             vkCmdPushConstants(commandBuffer, _effectPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(parameters), &parameters);
             vkCmdDraw(commandBuffer, 4, 1, 0, 0);
@@ -1927,7 +1928,7 @@ const GPU::Image* Compositor::cmdApplyColorTransform(VkCommandBuffer commandBuff
         return source;
     }
 
-    GPU::Image* target = passTarget(width, height);
+    GPU::Image* target = passTarget(width, height, BufferFormat);
 
     const VkDescriptorImageInfo imageInfo = { _sampler, source->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     const VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imageInfo, nullptr, nullptr };
@@ -1979,7 +1980,7 @@ const GPU::Image* Compositor::cmdApplyLut(VkCommandBuffer commandBuffer, const L
         return source;
     }
 
-    GPU::Image* target = passTarget(width, height);
+    GPU::Image* target = passTarget(width, height, BufferFormat);
 
     const VkDescriptorImageInfo imageInfo = { _sampler, source->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
     const VkDescriptorBufferInfo bufferInfo = { data.buffer->buffer(), 0, data.buffer->size() };

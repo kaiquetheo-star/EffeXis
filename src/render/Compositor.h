@@ -228,7 +228,7 @@ private:
     const GPU::Image* cmdApplyAcesOutput(VkCommandBuffer commandBuffer, const GPU::Image* source, uint32_t width, uint32_t height);
 
     // An image of a size for a pass, free until the next frame.
-    GPU::Image* passTarget(uint32_t width, uint32_t height);
+    GPU::Image* passTarget(uint32_t width, uint32_t height, VkFormat format = VK_FORMAT_UNDEFINED);
 
     // Rendering into a pass target, cleared first when asked; then the
     // target ready to be sampled.
@@ -296,6 +296,7 @@ private:
     VkDescriptorSetLayout _transformSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout _transformPipelineLayout = VK_NULL_HANDLE;
     VkPipeline _transformPipeline = VK_NULL_HANDLE;
+    VkPipeline _nodeColorPipeline = VK_NULL_HANDLE;     // The adjustment of a node, in float
     core::LutInterpolation _lutInterpolation = core::LutInterpolation::Tetrahedral;
     bool _gradeEnabled = true;
     core::ColorManagement _colorManagement;
