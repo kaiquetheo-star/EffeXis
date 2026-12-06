@@ -1,4 +1,4 @@
-find_package(Vulkan REQUIRED)
+﻿find_package(Vulkan REQUIRED)
 
 # Shader compilation tool
 function(compile_shader shader_source shader_output)
@@ -65,6 +65,7 @@ add_library(QuickEditCore STATIC
     core/Base64.cpp
     core/Guard.cpp
     core/History.cpp
+    core/Color.cpp
     core/Json.cpp
     core/Layers.cpp
     core/Lut.cpp
@@ -90,6 +91,7 @@ add_library(QuickEditMedia STATIC
     media/HwDevice.cpp
     media/MediaFile.cpp
     media/MediaManager.cpp
+    media/StillImage.cpp
     media/Thumbnails.cpp
     media/VideoPlayer.cpp
     media/VideoReader.cpp

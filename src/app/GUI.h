@@ -31,6 +31,7 @@
 
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <map>
 #include <mutex>
@@ -169,6 +170,60 @@ private:
     void requestLut(int nodeIndex);
     void setLut(const std::string& path);
     int _lutTarget = -1;
+
+    // The LUTs of a folder (OB-COLOR-004): chosen once, scanned with its
+    // subfolders; the folder stays with the project.
+    void requestLutFolder();
+    void setLutFolder(const std::string& folder);
+    void rescanLutFolder();
+    static void SDLCALL onLutFolder(void* userdata, const char* const* filelist, int filter);
+    std::vector<std::string> _lutFiles;
+    std::string _lutScanError;
+    int _lutNode = 0;   // The node a LUT of the library goes in.
+
+    // Grades copied between clips and stills (OB-COLOR-006): the source
+    // replaces the chain of the target, or goes at its end.
+    void copyGrade(core::Id target, const std::vector<core::ColorNode>& source, bool append, const std::string& label);
+    void gradeMenu(core::Id target, const char* id, const std::function<void(core::Id)>& onClip,
+        const std::function<void(core::Id)>& onStill);
+
+    // A still of the frame at the playhead (OB-COLOR-007): read back with
+    // the grade, then without it; its PNGs go next to the project file, and
+    // the small one is scaled to 720 in height.
+    struct StillCapture
+    {
+        bool requested = false;
+        bool copied = false;
+        bool readable = false;
+        int stage = 0;              // 0: with the grade, 1: without it
+        int waited = 0;
+        core::Time time = 0;
+        std::string name;
+        std::vector<core::ColorNode> colorNodes;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        std::shared_ptr<GPU::Buffer> buffer;
+        std::vector<uint8_t> graded;
+        std::vector<uint8_t> plain;
+    };
+
+    StillCapture _stillCapture;
+    void requestStill();
+    void cmdCaptureStill(VkCommandBuffer commandBuffer);
+    void readStillCapture();
+
+    // The pictures of the stills, as textures (made when first shown).
+    std::map<core::Id, ImTextureData*> _stillTextures;
+    ImTextureData* stillTexture(const core::Still& still);
+    std::vector<core::Id> _stillSelection;
+    std::set<core::Id> _stillMissing;
+
+    // A still's picture saved as an image: with its grade or without it.
+    void requestSaveStill(core::Id stillId, bool graded);
+    void saveStill(core::Id stillId, bool graded, const std::string& path);
+    static void SDLCALL onStillFile(void* userdata, const char* const* filelist, int filter);
+    core::Id _savingStill = core::InvalidId;
+    bool _savingStillGraded = true;
 
     // Tabs of the inspector: the selected clip, the effects of its track.
     void clipTab();
@@ -878,5 +933,9 @@ private:
     static constexpr SDL_DialogFileFilter lutFilters[] = {
         { "Cube LUT", "cube" },
         { "All files", "*" }
+    };
+
+    static constexpr SDL_DialogFileFilter imageFilters[] = {
+        { "PNG image", "png" }
     };
 };

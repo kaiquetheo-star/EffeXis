@@ -1,4 +1,4 @@
-#include <core/Project.h>
+﻿#include <core/Project.h>
 
 #include <algorithm>
 #include <cstddef>
@@ -424,6 +424,63 @@ std::vector<ColorNode> colorNodesFromJson(const Json& json)
     }
 
     return nodes;
+}
+
+
+Json stillsToJson(const std::vector<Still>& stills)
+{
+    Json array = Json::array();
+
+    for (const Still& still : stills) {
+        Json entry = Json::object();
+        entry["id"] = still.id;
+        entry["name"] = still.name;
+        entry["width"] = still.width;
+        entry["height"] = still.height;
+        entry["thumbnailWidth"] = still.thumbnailWidth;
+        entry["thumbnailHeight"] = still.thumbnailHeight;
+        entry["picture"] = still.picture;
+        entry["plain"] = still.plain;
+        entry["thumbnail"] = still.thumbnail;
+        entry["colorNodes"] = colorNodesToJson(still.colorNodes);
+        array.push_back(entry);
+    }
+
+    return array;
+}
+
+
+std::vector<Still> stillsFromJson(const Json& json)
+{
+    std::vector<Still> stills;
+
+    for (const Json& entry : json.items()) {
+        Still still;
+        still.id = (Id)entry["id"].toInt();
+        still.name = entry["name"].toString();
+        still.width = (int)entry["width"].toInt();
+        still.height = (int)entry["height"].toInt();
+        still.thumbnailWidth = (int)entry["thumbnailWidth"].toInt();
+        still.thumbnailHeight = (int)entry["thumbnailHeight"].toInt();
+        still.picture = entry["picture"].toString();
+        still.plain = entry["plain"].toString();
+        still.thumbnail = entry["thumbnail"].toString();
+        still.colorNodes = colorNodesFromJson(entry["colorNodes"]);
+
+        // An older project kept the pictures in the file: left out, only the
+        // grade stays.
+        if (still.thumbnailWidth <= 0 || still.thumbnailHeight <= 0) {
+            still.thumbnail.clear();
+        }
+
+        if (still.id == InvalidId) {
+            continue;
+        }
+
+        stills.push_back(std::move(still));
+    }
+
+    return stills;
 }
 
 
@@ -1859,6 +1916,48 @@ const ShaderDef* Project::findShader(const std::string& id) const
 }
 
 
+Still& Project::addStill(Still still)
+{
+    still.id = _nextId++;
+    _stills.push_back(std::move(still));
+    return _stills.back();
+}
+
+
+bool Project::removeStill(Id stillId)
+{
+    const auto it = std::find_if(_stills.begin(), _stills.end(), [stillId](const Still& still) { return still.id == stillId; });
+
+    if (it == _stills.end()) {
+        return false;
+    }
+
+    _stills.erase(it);
+    return true;
+}
+
+
+void Project::removeStills(const std::vector<Id>& stillIds)
+{
+    std::erase_if(_stills, [&stillIds](const Still& still) {
+        return std::find(stillIds.begin(), stillIds.end(), still.id) != stillIds.end();
+    });
+}
+
+
+void Project::clearStills()
+{
+    _stills.clear();
+}
+
+
+const Still* Project::findStill(Id stillId) const
+{
+    const auto it = std::find_if(_stills.begin(), _stills.end(), [stillId](const Still& still) { return still.id == stillId; });
+    return (it != _stills.end()) ? &*it : nullptr;
+}
+
+
 bool Project::unfoldAudioStreams(Id clipId)
 {
     Clip* clip = findClip(clipId);
@@ -2414,6 +2513,31 @@ Json Project::toJson(const std::filesystem::path& projectDir) const
 
     json["lutInterpolation"] = (_lutInterpolation == LutInterpolation::Trilinear) ? "trilinear" : "tetrahedral";
 
+    if (!_lutFolder.empty()) {
+        json["lutFolder"] = _lutFolder;
+    }
+
+    if (!_stills.empty()) {
+        Json stills = Json::array();
+
+        for (const Still& still : _stills) {
+            Json entry = Json::object();
+            entry["id"] = still.id;
+            entry["name"] = still.name;
+            entry["width"] = still.width;
+            entry["height"] = still.height;
+            entry["thumbnailWidth"] = still.thumbnailWidth;
+            entry["thumbnailHeight"] = still.thumbnailHeight;
+            entry["picture"] = still.picture;
+            entry["plain"] = still.plain;
+            entry["thumbnail"] = still.thumbnail;
+            entry["colorNodes"] = colorNodesToJson(still.colorNodes);
+            stills.push_back(entry);
+        }
+
+        json["stills"] = stills;
+    }
+
     return json;
 }
 
@@ -2498,6 +2622,10 @@ void Project::fromJson(const Json& json, const std::filesystem::path& projectDir
 
     for (const MediaItem& item : loaded._media) maxId = std::max(maxId, item.id);
 
+    loaded._stills = stillsFromJson(json["stills"]);
+
+    for (const Still& still : loaded._stills) maxId = std::max(maxId, still.id);
+
     for (const Sequence& sequence : loadedSequences) {
     maxId = std::max(maxId, sequence.id);
 
@@ -2526,6 +2654,7 @@ void Project::fromJson(const Json& json, const std::filesystem::path& projectDir
     loaded._nextId = std::max<Id>((Id)json["nextId"].toInt(), maxId + 1);
 
     loaded._lutInterpolation = (json["lutInterpolation"].toString() == "trilinear") ? LutInterpolation::Trilinear : LutInterpolation::Tetrahedral;
+    loaded._lutFolder = json["lutFolder"].toString();
 
     for (Sequence& sequence : loadedSequences) {
         // Older files: sequences without ids.

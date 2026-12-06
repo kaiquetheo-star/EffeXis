@@ -734,10 +734,12 @@ const GPU::Image* Compositor::cmdApplyEffects(VkCommandBuffer commandBuffer, con
     // (OB-COLOR-011).
     bool graded = false;
 
-    for (const ColorNode& node : layer.clip->colorNodes) {
-        if (node.enabled) {
-            graded = true;
-            break;
+    if (_gradeEnabled) {
+        for (const ColorNode& node : layer.clip->colorNodes) {
+            if (node.enabled) {
+                graded = true;
+                break;
+            }
         }
     }
 
@@ -748,9 +750,11 @@ const GPU::Image* Compositor::cmdApplyEffects(VkCommandBuffer commandBuffer, con
     const uint32_t width = source->width();
     const uint32_t height = source->height();
 
-    for (const ColorNode& node : layer.clip->colorNodes) {
-        if (node.enabled) {
-            source = cmdApplyNode(commandBuffer, node, source, width, height, layer.localTime);
+    if (_gradeEnabled) {
+        for (const ColorNode& node : layer.clip->colorNodes) {
+            if (node.enabled) {
+                source = cmdApplyNode(commandBuffer, node, source, width, height, layer.localTime);
+            }
         }
     }
 

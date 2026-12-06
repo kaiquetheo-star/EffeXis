@@ -18,6 +18,7 @@
 #include <core/Guard.h>
 #include <core/Layers.h>
 #include <core/Subtitles.h>
+#include <media/StillImage.h>
 
 #include <algorithm>
 #include <cctype>
@@ -437,6 +438,10 @@ void GUI::cmdCompose(VkCommandBuffer commandBuffer)
     _compositor->beginFrame();
     _compositor->setLutInterpolation(_project.lutInterpolation());
 
+    // A still of the gallery being kept: the frame with the grade, then the
+    // same frame without it.
+    _compositor->setGradeEnabled(!(_stillCapture.requested && _stillCapture.stage == 1));
+
     const Sequence& sequence = _project.sequence();
 
     for (auto& [key, decoder] : _decoders) {
@@ -653,11 +658,12 @@ void GUI::cmdCompose(VkCommandBuffer commandBuffer)
     // The viewer is drawn at its size on the screen (at most the one of the
     // sequence, in steps of an eighth to keep the same images while it is
     // resized): much less to draw and blur for a 4K sequence in a small
-    // viewer. A frame asked by the MCP server is at full size.
+    // viewer. A frame asked by the MCP server is at full size, and a still
+    // being kept is at the full resolution of the sequence.
     uint32_t outputWidth = sequence.width;
     uint32_t outputHeight = sequence.height;
 
-    if (!_viewerFullResolution && !_frameCapture.requested && _viewerPixelWidth > 0.f && sequence.width > 0) {
+    if (!_viewerFullResolution && !_frameCapture.requested && !_stillCapture.requested && _viewerPixelWidth > 0.f && sequence.width > 0) {
         const float fraction = std::clamp(std::ceil(8.f * _viewerPixelWidth / (float)sequence.width) / 8.f, 0.125f, 1.f);
         outputWidth = std::max(16u, (uint32_t)std::lround((float)sequence.width * fraction) & ~1u);
         outputHeight = std::max(16u, (uint32_t)std::lround((float)sequence.height * fraction) & ~1u);
@@ -667,6 +673,9 @@ void GUI::cmdCompose(VkCommandBuffer commandBuffer)
 
     // A frame asked by the MCP server.
     cmdCaptureFrame(commandBuffer);
+
+    // A frame kept as a still (OB-COLOR-007).
+    cmdCaptureStill(commandBuffer);
 }
 
 
@@ -6570,7 +6579,71 @@ void GUI::colorPanel()
 
     ImGui::Separator();
 
+    // The clips of the sequence: one picked to grade, its grade copied to
+    // and from the others and the stills (OB-COLOR-006).
+    if (ImGui::CollapsingHeader(tr(ICON_MD_VIDEO_LIBRARY " Clips"), ImGuiTreeNodeFlags_DefaultOpen)) {
+        std::vector<Id> ids;
+
+        for (const Track& track : _project.sequence().videoTracks) {
+            for (const Clip& listed : track.clips) {
+                if (listed.kind == ClipKind::Media) {
+                    ids.push_back(listed.id);
+                }
+            }
+        }
+
+        if (ids.empty()) {
+            ImGui::TextDisabled("%s", tr("No clips in this sequence."));
+        }
+
+        for (Id id : ids) {
+            const Clip* listed = _project.findClip(id);
+
+            if (!listed) {
+                continue;
+            }
+
+            const MediaItem* item = _project.findMedia(listed->mediaId);
+            const std::string name = item ? item->name() : tr("Clip");
+            const bool selected = std::find(_selection.begin(), _selection.end(), id) != _selection.end();
+
+            ImGui::PushID((int)id);
+
+            if (ImGui::Selectable(name.c_str(), selected)) {
+                _selection = { id };
+            }
+
+            if (!listed->colorNodes.empty()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled(ICON_MD_ACCOUNT_TREE " %d", (int)listed->colorNodes.size());
+            }
+
+            if (ImGui::BeginPopupContextItem()) {
+                gradeMenu(id, tr(ICON_MD_CONTENT_COPY " Apply grade"), [this, id](Id source) {
+                    const Clip* from = _project.findClip(source);
+                    if (from) copyGrade(id, from->colorNodes, false, "Apply grade");
+                }, [this, id](Id stillId) {
+                    const Still* still = _project.findStill(stillId);
+                    if (still) copyGrade(id, still->colorNodes, false, "Apply grade");
+                });
+
+                gradeMenu(id, tr(ICON_MD_ADD_LINK " Append grade"), [this, id](Id source) {
+                    const Clip* from = _project.findClip(source);
+                    if (from) copyGrade(id, from->colorNodes, true, "Append grade");
+                }, [this, id](Id stillId) {
+                    const Still* still = _project.findStill(stillId);
+                    if (still) copyGrade(id, still->colorNodes, true, "Append grade");
+                });
+
+                ImGui::EndPopup();
+            }
+
+            ImGui::PopID();
+        }
+    }
+
     if (!media) {
+        ImGui::Separator();
         ImGui::TextDisabled("%s", tr("Select a video clip."));
         ImGui::End();
         return;
@@ -6585,9 +6658,16 @@ void GUI::colorPanel()
 
     ImGui::SeparatorText(tr(ICON_MD_ACCOUNT_TREE " Nodes"));
 
+    // The current node: where the library puts a LUT.
+    _lutNode = std::clamp(_lutNode, 0, std::max(0, (int)clip->colorNodes.size() - 1));
+
     for (int i = 0; i < (int)clip->colorNodes.size(); i++) {
         ColorNode& node = clip->colorNodes[(size_t)i];
         ImGui::PushID(i);
+
+        ImGui::RadioButton("##current", &_lutNode, i);
+        ImGui::SetItemTooltip("%s", tr("The node a LUT of the library goes in"));
+        ImGui::SameLine();
 
         bool enabled = node.enabled;
 
@@ -6683,10 +6763,576 @@ void GUI::colorPanel()
         commit(edit);
     }
 
+    // The LUTs of a folder (OB-COLOR-004): chosen once, scanned with its
+    // subfolders; a click puts one in the current node, or adds a node.
+    ImGui::SeparatorText(tr(ICON_MD_FOLDER " LUT library"));
+
+    if (ImGui::Button(tr(ICON_MD_FOLDER_OPEN " Choose a folder"))) {
+        requestLutFolder();
+    }
+
+    ImGui::SameLine();
+
+    if (ImGui::Button(ICON_MD_REFRESH)) {
+        rescanLutFolder();
+    }
+
+    ImGui::SetItemTooltip("%s", tr("Scan the folder again"));
+
+    const std::string& folder = _project.lutFolder();
+
+    if (folder.empty()) {
+        ImGui::TextDisabled("%s", tr("No folder of LUTs chosen."));
+    }
+    else {
+        ImGui::TextDisabled("%s", folder.c_str());
+        ImGui::SetItemTooltip("%s", folder.c_str());
+    }
+
+    if (!_lutScanError.empty()) {
+        ImGui::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.f), ICON_MD_WARNING " %s", _lutScanError.c_str());
+    }
+
+    if (!_lutFiles.empty()) {
+        const float height = 6.f * ImGui::GetTextLineHeightWithSpacing() + 2.f * ImGui::GetStyle().WindowPadding.y;
+
+        if (ImGui::BeginChild("##lutFiles", ImVec2(0.f, height), ImGuiChildFlags_Borders)) {
+            for (const std::string& file : _lutFiles) {
+                ImGui::PushID(file.c_str());
+
+                if (ImGui::Selectable(lutFileName(file).c_str())) {
+                    // In the current node, or a node after the others
+                    // (OB-COLOR-005).
+                    const bool current = _lutNode >= 0 && (size_t)_lutNode < clip->colorNodes.size();
+                    _lutTarget = current ? _lutNode : -1;
+                    setLut(file);
+                }
+
+                ImGui::SetItemTooltip("%s", file.c_str());
+                ImGui::PopID();
+            }
+        }
+
+        ImGui::EndChild();
+    }
+
+    // The stills of the gallery (OB-COLOR-007): the frame at the playhead
+    // kept with its grade; applied to a clip, or appended.
+    ImGui::SeparatorText(tr(ICON_MD_PHOTO_LIBRARY " Stills"));
+
+    if (ImGui::Button(tr(ICON_MD_ADD_A_PHOTO " Save still"))) {
+        requestStill();
+    }
+
+    ImGui::SetItemTooltip("%s", tr("Keep the frame at the playhead with its grade."));
+
+    std::vector<Id> stillsToDelete;
+
+    if (!_project.stills().empty()) {
+        ImGui::SameLine();
+
+        if (ImGui::Button(tr("Select all"))) {
+            _stillSelection.clear();
+
+            for (const Still& still : _project.stills()) {
+                _stillSelection.push_back(still.id);
+            }
+        }
+
+        ImGui::SameLine();
+        ImGui::BeginDisabled(_stillSelection.empty());
+
+        if (ImGui::Button(tr(ICON_MD_DELETE " Delete selected"))) {
+            stillsToDelete = _stillSelection;
+        }
+
+        ImGui::EndDisabled();
+
+        ImGui::SameLine();
+
+        if (ImGui::Button(tr("Delete all"))) {
+            for (const Still& still : _project.stills()) {
+                stillsToDelete.push_back(still.id);
+            }
+
+            _stillSelection = stillsToDelete;
+        }
+    }
+
+    if (!_project.stills().empty()) {
+        const float pictureWidth = 112.f;
+        const float spacing = ImGui::GetStyle().ItemSpacing.x;
+        const float height = pictureWidth + 3.f * ImGui::GetTextLineHeightWithSpacing() + 2.f * ImGui::GetStyle().WindowPadding.y;
+
+        if (ImGui::BeginChild("##stills", ImVec2(0.f, height), ImGuiChildFlags_Borders)) {
+            const float available = ImGui::GetContentRegionAvail().x;
+            const int columns = std::max(1, (int)((available + spacing) / (pictureWidth + spacing)));
+            int column = 0;
+
+            for (const Still& still : _project.stills()) {
+                ImTextureData* texture = stillTexture(still);
+
+                ImGui::PushID((int)still.id);
+
+                if (column > 0) {
+                    ImGui::SameLine();
+                }
+
+                ImGui::BeginGroup();
+
+                if (texture) {
+                    ImGui::Image(texture->GetTexRef(), ImVec2((float)still.thumbnailWidth, (float)still.thumbnailHeight));
+                }
+                else {
+                    ImGui::Dummy(ImVec2((float)still.thumbnailWidth, (float)still.thumbnailHeight));
+                    ImGui::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.f), ICON_MD_WARNING " %s", tr("The picture of the still is missing."));
+                }
+
+                const bool selected = std::find(_stillSelection.begin(), _stillSelection.end(), still.id) != _stillSelection.end();
+
+                if (ImGui::Selectable(still.name.c_str(), selected, 0, ImVec2(pictureWidth, 0.f))) {
+                    if (ImGui::GetIO().KeyCtrl) {
+                        if (selected) {
+                            std::erase(_stillSelection, still.id);
+                        }
+                        else {
+                            _stillSelection.push_back(still.id);
+                        }
+                    }
+                    else {
+                        _stillSelection = { still.id };
+                    }
+                }
+
+                ImGui::EndGroup();
+
+                if (ImGui::BeginPopupContextItem()) {
+                    ImGui::BeginDisabled(!media);
+
+                    if (ImGui::MenuItem(tr(ICON_MD_CONTENT_COPY " Apply the grade to the clip"))) {
+                        copyGrade(clip->id, still.colorNodes, false, "Apply still grade");
+                    }
+
+                    if (ImGui::MenuItem(tr(ICON_MD_ADD_LINK " Append the grade to the clip"))) {
+                        copyGrade(clip->id, still.colorNodes, true, "Append still grade");
+                    }
+
+                    ImGui::EndDisabled();
+                    ImGui::Separator();
+
+                    if (ImGui::MenuItem(tr(ICON_MD_SAVE_ALT " Save the picture"))) {
+                        requestSaveStill(still.id, true);
+                    }
+
+                    if (ImGui::MenuItem(tr(ICON_MD_SAVE_ALT " Save the picture without the grade"))) {
+                        requestSaveStill(still.id, false);
+                    }
+
+                    ImGui::Separator();
+
+                    if (ImGui::MenuItem(tr(ICON_MD_DELETE " Delete"))) {
+                        stillsToDelete = { still.id };
+                    }
+
+                    ImGui::EndPopup();
+                }
+
+                ImGui::EndGroup();
+
+                column = (column + 1) % columns;
+
+                ImGui::PopID();
+            }
+        }
+
+        ImGui::EndChild();
+    }
+    else {
+        ImGui::TextDisabled("%s", tr("No stills yet."));
+    }
+
+    if (!stillsToDelete.empty()) {
+        _project.removeStills(stillsToDelete);
+
+        for (Id id : stillsToDelete) {
+            if (ImTextureData* texture = _stillTextures[id]) {
+                ImGui::UnregisterUserTexture(texture);
+                texture->DestroyPixels();
+                IM_DELETE(texture);
+            }
+
+            _stillTextures.erase(id);
+            _stillMissing.erase(id);
+        }
+
+        std::erase_if(_stillSelection, [&stillsToDelete](Id id) {
+            return std::find(stillsToDelete.begin(), stillsToDelete.end(), id) != stillsToDelete.end();
+        });
+
+        commit("Delete stills");
+    }
+
     ImGui::End();
 }
 
 
+ImTextureData* GUI::stillTexture(const Still& still)
+{
+    ImTextureData* texture = _stillTextures[still.id];
+
+    if (texture) {
+        return texture;
+    }
+
+    std::filesystem::path path = core::stillFullPath(_projectPath.parent_path(), still.picture);
+
+    int width = 0;
+    int height = 0;
+    std::vector<uint8_t> rgba = media::readImage(path, width, height);
+
+    if (rgba.empty() || width <= 0 || height <= 0) {
+        _stillMissing.insert(still.id);
+        return nullptr;
+    }
+
+    texture = IM_NEW(ImTextureData)();
+    texture->Create(ImTextureFormat_RGBA32, width, height);
+
+    if (!texture->GetPixels()) {
+        IM_DELETE(texture);
+        return nullptr;
+    }
+
+    std::memcpy(texture->GetPixels(), rgba.data(), rgba.size());
+    texture->UpdateRect = { 0, 0, (unsigned short)width, (unsigned short)height };
+    texture->Updates.push_back(texture->UpdateRect);
+    texture->SetStatus(ImTextureStatus_WantUpdates);
+    ImGui::RegisterUserTexture(texture);
+
+    _stillTextures[still.id] = texture;
+    _stillMissing.erase(still.id);
+    return texture;
+}
+void GUI::gradeMenu(Id target, const char* label, const std::function<void(Id)>& onClip,
+    const std::function<void(Id)>& onStill)
+{
+    (void)target;
+
+    if (!ImGui::BeginMenu(label)) {
+        return;
+    }
+
+    if (ImGui::BeginMenu(tr(ICON_MD_MOVIE " From a clip"))) {
+        bool any = false;
+
+        for (const Track& track : _project.sequence().videoTracks) {
+            for (const Clip& clip : track.clips) {
+                if (clip.kind != ClipKind::Media || clip.id == target || clip.colorNodes.empty()) {
+                    continue;
+                }
+
+                const MediaItem* item = _project.findMedia(clip.mediaId);
+                const std::string name = item ? item->name() : tr("Clip");
+
+                any = true;
+
+                if (ImGui::MenuItem((name + "###source" + std::to_string(clip.id)).c_str())) {
+                    onClip(clip.id);
+                }
+            }
+        }
+
+        if (!any) {
+            ImGui::TextDisabled("%s", tr("No other clip has a grade."));
+        }
+
+        ImGui::EndMenu();
+    }
+
+    if (ImGui::BeginMenu(tr(ICON_MD_PHOTO_LIBRARY " From a still"))) {
+        if (_project.stills().empty()) {
+            ImGui::TextDisabled("%s", tr("No stills yet."));
+        }
+
+        for (const Still& still : _project.stills()) {
+            if (ImGui::MenuItem((still.name + "###still" + std::to_string(still.id)).c_str())) {
+                onStill(still.id);
+            }
+        }
+
+        ImGui::EndMenu();
+    }
+
+    ImGui::EndMenu();
+}
+
+
+void GUI::copyGrade(Id target, const std::vector<ColorNode>& source, bool append, const std::string& label)
+{
+    Clip* clip = _project.findClip(target);
+
+    if (!clip) {
+        return;
+    }
+
+    if (append) {
+        appendGrade(clip->colorNodes, source);
+    }
+    else {
+        applyGrade(clip->colorNodes, source);
+    }
+
+    commit(label);
+}
+
+
+void GUI::requestLutFolder()
+{
+    SDL_ShowOpenFolderDialog(
+        GUI::onLutFolder,         // callback
+        this,                     // userdata
+        window(),                 // parent window
+        nullptr,                  // default location
+        false                     // allow_many
+    );
+}
+
+
+void SDLCALL GUI::onLutFolder(void* userdata, const char* const* filelist, int filter)
+{
+    (void)filter;
+
+    GUI* gui = reinterpret_cast<GUI*>(userdata);
+
+    if (gui && filelist && filelist[0]) {
+        gui->setLutFolder(filelist[0]);
+    }
+}
+
+
+void GUI::setLutFolder(const std::string& folder)
+{
+    _project.setLutFolder(folder);
+    rescanLutFolder();
+    commit("Choose LUT folder");
+}
+
+
+void GUI::rescanLutFolder()
+{
+    _lutFiles.clear();
+    _lutScanError.clear();
+    _lutFiles = scanLutFolder(std::filesystem::path(_project.lutFolder()), _lutScanError);
+}
+
+
+void GUI::requestStill()
+{
+    Clip* clip = _selection.empty() ? nullptr : _project.findClip(_selection.front());
+
+    if (!clip || clip->kind != ClipKind::Media) {
+        return;
+    }
+
+    _stillCapture = StillCapture();
+    _stillCapture.requested = true;
+    _stillCapture.time = _playhead;
+    _stillCapture.colorNodes = clip->colorNodes;
+    _stillCapture.name = std::string(tr("Still")) + " " + std::to_string(_project.stills().size() + 1);
+}
+
+
+void GUI::cmdCaptureStill(VkCommandBuffer commandBuffer)
+{
+    StillCapture& capture = _stillCapture;
+
+    if (!capture.requested || capture.copied) {
+        return;
+    }
+
+    // Once the pictures of that time are decoded, and the viewer on it.
+    capture.waited++;
+
+    if (_playhead != capture.time || capture.waited < 3 || (_viewerLoading && capture.waited < 300)) {
+        return;
+    }
+
+    GPU::Image* output = _compositor->output();
+
+    if (!output) {
+        return;
+    }
+
+    capture.width = output->width();
+    capture.height = output->height();
+    capture.buffer = std::make_shared<GPU::Buffer>("Still capture", device(),
+        (VkDeviceSize)capture.width * capture.height * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    capture.buffer->bind();
+
+    output->cmdBarrierTransition(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+    VkBufferImageCopy region = {};
+    region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+    region.imageExtent = { capture.width, capture.height, 1 };
+    vkCmdCopyImageToBuffer(commandBuffer, output->image(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        capture.buffer->buffer(), 1, &region);
+
+    output->cmdBarrierTransition(commandBuffer, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    VkMemoryBarrier hostBarrier = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+    hostBarrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    hostBarrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+        &hostBarrier, 0, nullptr, 0, nullptr);
+
+    capture.copied = true;
+}
+
+
+void GUI::readStillCapture()
+{
+    StillCapture& capture = _stillCapture;
+
+    if (!capture.requested || !capture.copied || !capture.buffer) {
+        return;
+    }
+
+    // The frame that copied it is done (eventBeforeFrame comes before the
+    // wait of the next frame).
+    vkDeviceWaitIdle(device().device());
+
+    const uint8_t* pixels = (const uint8_t*)capture.buffer->mappedMemory();
+    const int width = (int)capture.width;
+    const int height = (int)capture.height;
+
+    if (width <= 0 || height <= 0) {
+        _stillCapture = StillCapture();
+        return;
+    }
+
+    // The pictures of the still are the whole frame, and the small one of the
+    // gallery is 720 in height (OB-COLOR-007).
+    const std::vector<uint8_t> plainRgba = media::scaleRgba(pixels, width, height, width);
+    capture.buffer.reset();
+
+    if (capture.stage == 0) {
+        // With the grade: the one kept. Now the same frame without it.
+        capture.graded = plainRgba;
+        capture.stage = 1;
+        capture.copied = false;
+        capture.waited = 0;
+        return;
+    }
+
+    capture.plain = plainRgba;
+
+    core::Still still;
+    still.name = capture.name;
+    still.colorNodes = capture.colorNodes;
+    still.width = width;
+    still.height = height;
+
+    core::Still& added = _project.addStill(std::move(still));
+    const core::Id stillId = added.id;
+
+    int thumbnailWidth = 0;
+    int thumbnailHeight = 0;
+    core::stillThumbnailSize(width, height, thumbnailWidth, thumbnailHeight);
+
+    const std::filesystem::path stillsDir = _projectPath.empty() ? (std::filesystem::temp_directory_path() / "EffeXis" / "stills")
+        : (std::filesystem::path(_projectPath.parent_path() / core::stillsFolder(_projectPath).filename()));
+
+    const std::string folderName = _projectPath.empty() ? std::string() : core::stillsFolder(_projectPath).filename().string();
+
+    auto stillFile = [&](core::StillPicture picture) {
+        return stillsDir / core::stillFileName(stillId, picture);
+    };
+
+    const std::vector<uint8_t> gradedPng = media::encodePng(capture.graded.data(), width, height);
+    const std::vector<uint8_t> plainPng = media::encodePng(capture.plain.data(), width, height);
+    const std::vector<uint8_t> thumbnailPng = media::encodePng(capture.plain.data(), width, height, thumbnailWidth);
+
+    added.picture = _projectPath.empty() ? stillFile(core::StillPicture::Graded).string()
+        : folderName + "/" + core::stillFileName(stillId, core::StillPicture::Graded);
+    added.plain = _projectPath.empty() ? stillFile(core::StillPicture::Plain).string()
+        : folderName + "/" + core::stillFileName(stillId, core::StillPicture::Plain);
+    added.thumbnail = _projectPath.empty() ? stillFile(core::StillPicture::Thumbnail).string()
+        : folderName + "/" + core::stillFileName(stillId, core::StillPicture::Thumbnail);
+    added.thumbnailWidth = thumbnailWidth;
+    added.thumbnailHeight = thumbnailHeight;
+
+    if (!core::writeFileBytes(stillFile(core::StillPicture::Graded), gradedPng) ||
+        !core::writeFileBytes(stillFile(core::StillPicture::Plain), plainPng) ||
+        !core::writeFileBytes(stillFile(core::StillPicture::Thumbnail), thumbnailPng)) {
+        _project.removeStill(stillId);
+        _stillCapture = StillCapture();
+        setErrorMessage(tr("The picture of the still could not be saved."));
+        return;
+    }
+
+    _stillCapture = StillCapture();
+    commit("Save still");
+}
+
+
+void GUI::requestSaveStill(Id stillId, bool graded)
+{
+    _savingStill = stillId;
+    _savingStillGraded = graded;
+
+    SDL_ShowSaveFileDialog(
+        GUI::onStillFile,         // callback
+        this,                     // userdata
+        window(),                 // parent window
+        imageFilters,
+        SDL_arraysize(imageFilters),
+        nullptr                   // default location
+    );
+}
+
+
+void SDLCALL GUI::onStillFile(void* userdata, const char* const* filelist, int filter)
+{
+    (void)filter;
+
+    GUI* gui = reinterpret_cast<GUI*>(userdata);
+
+    if (gui && filelist && filelist[0]) {
+        gui->saveStill(gui->_savingStill, gui->_savingStillGraded, filelist[0]);
+    }
+}
+
+
+void GUI::saveStill(Id stillId, bool graded, const std::string& path)
+{
+    const core::Still* still = _project.findStill(stillId);
+
+    if (!still) {
+        return;
+    }
+
+    const std::filesystem::path file = core::stillFullPath(_projectPath.parent_path(), still->picture);
+
+    const std::vector<uint8_t> bytes = core::readFileBytes(file);
+
+    if (bytes.empty()) {
+        setErrorMessage(tr("The picture of the still is missing."));
+        return;
+    }
+
+    std::filesystem::path target(path);
+
+    if (target.extension().empty()) {
+        target += ".png";
+    }
+
+    if (!core::writeFileBytes(target, bytes)) {
+        setErrorMessage(tr("The picture could not be saved."));
+    }
+}
 void GUI::requestLut(int nodeIndex)
 {
     _lutTarget = nodeIndex;
@@ -6727,6 +7373,7 @@ void GUI::setLut(const std::string& path)
         // In the node picked: it replaces its LUT (OB-COLOR-005).
         nodes[(size_t)_lutTarget].lut = path;
         nodes[(size_t)_lutTarget].enabled = true;
+        _lutNode = _lutTarget;
         commit("Set LUT");
     }
     else {
@@ -6734,6 +7381,7 @@ void GUI::setLut(const std::string& path)
         ColorNode node = makeColorNode();
         node.lut = path;
         nodes.push_back(std::move(node));
+        _lutNode = (int)nodes.size() - 1;
         commit("Append LUT");
     }
 
@@ -7396,6 +8044,21 @@ void GUI::replaceProject(Project project, const std::filesystem::path& path)
     _effectsTrack = InvalidId;
     _layerCanvas.cancel();
 
+    // The stills of the previous project, and a still being kept, go.
+    for (auto& [id, texture] : _stillTextures) {
+        (void)id;
+        ImGui::UnregisterUserTexture(texture);
+        texture->DestroyPixels();
+        IM_DELETE(texture);
+    }
+
+    _stillTextures.clear();
+    _stillMissing.clear();
+    _stillSelection.clear();
+    _stillCapture = StillCapture();
+    _lutFiles.clear();
+    _lutScanError.clear();
+
     _project = std::move(project);
     _projectPath = path;
     _selection.clear();
@@ -7403,6 +8066,13 @@ void GUI::replaceProject(Project project, const std::filesystem::path& path)
     _playhead = 0;
     _history.reset(_project);
     projectChanged();
+
+    // The LUTs of the folder the project remembers.
+    _lutNode = 0;
+
+    if (!_project.lutFolder().empty()) {
+        rescanLutFolder();
+    }
 
     // The copy of the previous project goes: this one has no changes yet.
     if (std::exchange(_autosaveWritten, false)) {
@@ -7910,6 +8580,12 @@ void GUI::eventBeforeFrame()
         _resetDecoders = false;
         vkDeviceWaitIdle(device().device());
         _decoders.clear();
+    }
+
+    // A still whose frame was copied: read here, between two frames, once
+    // the GPU is done with it.
+    if (_stillCapture.copied) {
+        readStillCapture();
     }
 
     // Actions asked from the menus, between two frames: their confirmation

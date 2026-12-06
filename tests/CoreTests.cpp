@@ -10,6 +10,7 @@
 #include <core/EffectPresets.h>
 #include <core/History.h>
 #include <core/Layers.h>
+#include <core/Color.h>
 #include <core/Lut.h>
 #include <core/TextEdit.h>
 #include <core/Json.h>
@@ -17,6 +18,7 @@
 #include <core/Subtitles.h>
 #include <core/Time.h>
 #include <core/VideoEffects.h>
+#include <media/StillImage.h>
 
 #include <algorithm>
 #include <cmath>
@@ -1468,6 +1470,196 @@ void testColorNodes()
 }
 
 
+void testGradesAndStills()
+{
+    Project project;
+    const Id media = project.importMedia(std::filesystem::temp_directory_path() / "QuickEditTests" / "color.mp4");
+    const Id clipId = project.addClip(media, project.sequence().videoTracks[0].id, 0);
+    CHECK(clipId != InvalidId);
+
+    Clip* clip = project.findClip(clipId);
+    CHECK(clip != nullptr);
+
+    // The grade of the source, and one the destination already has.
+    std::vector<ColorNode> source(2, makeColorNode());
+    source[0].lut = "C:/luts/a.cube";
+    source[1].lut = "C:/luts/b.cube";
+    source[1].enabled = false;
+    source[1].adjustment[0].value = 0.5f;
+
+    std::vector<ColorNode> destination(1, makeColorNode());
+    destination[0].lut = "C:/luts/old.cube";
+
+    // Apply: the destination becomes the source.
+    applyGrade(destination, source);
+    CHECK(destination.size() == 2);
+    CHECK(destination[0].lut == "C:/luts/a.cube");
+    CHECK(destination[1].lut == "C:/luts/b.cube");
+    CHECK(!destination[1].enabled);
+    CHECK(std::abs(destination[1].adjustment[0].value - 0.5f) < 1e-6f);
+
+    // Append: the source after what the destination had, in their order.
+    std::vector<ColorNode> appended(1, makeColorNode());
+    appended[0].lut = "C:/luts/first.cube";
+    appendGrade(appended, source);
+    CHECK(appended.size() == 3);
+    CHECK(appended[0].lut == "C:/luts/first.cube");
+    CHECK(appended[1].lut == "C:/luts/a.cube");
+    CHECK(appended[2].lut == "C:/luts/b.cube");
+
+    // Undo: each action is a step of the history, which brings the chain of
+    // the project back to what it was. The project is rebuilt from its
+    // snapshot by an undo, so the clip is looked up each time.
+    History history;
+    history.reset(project);
+    CHECK(!history.modified());
+
+    applyGrade(project.findClip(clipId)->colorNodes, source);
+    history.commit(project, "Apply grade");
+    CHECK(project.findClip(clipId)->colorNodes.size() == 2);
+
+    history.undo(project);
+    CHECK(project.findClip(clipId)->colorNodes.empty());
+    CHECK(!history.modified());
+
+    history.redo(project);
+    CHECK(project.findClip(clipId)->colorNodes.size() == 2);
+
+    std::vector<ColorNode> extra(1, makeColorNode());
+    extra[0].lut = "C:/luts/last.cube";
+    appendGrade(project.findClip(clipId)->colorNodes, extra);
+    history.commit(project, "Append grade");
+    CHECK(project.findClip(clipId)->colorNodes.size() == 3);
+    CHECK(project.findClip(clipId)->colorNodes.back().lut == "C:/luts/last.cube");
+
+    history.undo(project);
+    CHECK(project.findClip(clipId)->colorNodes.size() == 2);
+
+    // The grade of a still, applied to the clip.
+    Still fromStill;
+    fromStill.name = "Still 2";
+    fromStill.colorNodes = source;
+    const Id secondStill = project.addStill(fromStill).id;
+    applyGrade(project.findClip(clipId)->colorNodes, project.findStill(secondStill)->colorNodes);
+    history.commit(project, "Apply still grade");
+    CHECK(project.findClip(clipId)->colorNodes.size() == 2);
+    CHECK(project.findClip(clipId)->colorNodes[0].lut == "C:/luts/a.cube");
+
+    // The project as the gallery sees it now, without that still.
+    project.removeStill(secondStill);
+
+    // A folder of LUTs, with subfolders, and files that are not LUTs.
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "QuickEditTests" / "luts";
+    std::filesystem::create_directories(folder / "nested" / "deeper");
+
+    const auto touch = [](const std::filesystem::path& path) {
+        std::ofstream file(path, std::ios::binary);
+        file << "LUT_3D_SIZE 2\n";
+    };
+
+    touch(folder / "a.cube");
+    touch(folder / "B.CUBE");
+    touch(folder / "nested" / "c.CuBe");
+    touch(folder / "nested" / "deeper" / "d.cube");
+    touch(folder / "notes.txt");
+    touch(folder / "look.look");
+
+    std::string error;
+    const std::vector<std::string> found = scanLutFolder(folder, error);
+    CHECK(error.empty());
+    CHECK(found.size() == 4);
+
+    if (found.size() == 4) {
+        CHECK(found[0].find("B.CUBE") != std::string::npos);
+        CHECK(found[1].find("a.cube") != std::string::npos);
+        CHECK(found[2].find("c.CuBe") != std::string::npos);
+        CHECK(found[3].find("d.cube") != std::string::npos);
+    }
+
+    // A folder that does not exist: an error, no files, no exception.
+    error.clear();
+    CHECK(scanLutFolder(folder / "missing", error).empty());
+    CHECK(!error.empty());
+
+    // A still: its grade, and the pictures in files next to the project; the
+    // small one of the gallery is 720 in height (OB-COLOR-007).
+    Still still;
+    still.name = "Still 1";
+    still.colorNodes = source;
+
+    const Id stillId = project.addStill(still).id;
+    CHECK(stillId != InvalidId);
+    CHECK(project.stills().size() == 1);
+
+    int thumbnailWidth = 0;
+    int thumbnailHeight = 0;
+    core::stillThumbnailSize(1920, 1080, thumbnailWidth, thumbnailHeight);
+    CHECK(thumbnailWidth == 1280);
+    CHECK(thumbnailHeight >= 720);
+
+    int thumbnailWidth4k = 0;
+    int thumbnailHeight4k = 0;
+    core::stillThumbnailSize(3840, 2160, thumbnailWidth4k, thumbnailHeight4k);
+    CHECK(thumbnailWidth4k == 1280);
+    CHECK(thumbnailHeight4k >= 720);
+
+    project.setLutFolder("C:/luts/of/the/user");
+
+    const Json json = project.toJson({});
+    Project loaded;
+    loaded.fromJson(Json::parse(json.dump()), {});
+
+    CHECK(loaded.lutFolder() == "C:/luts/of/the/user");
+    CHECK(loaded.stills().size() == 1);
+
+    const Still* restored = loaded.findStill(stillId);
+    CHECK(restored != nullptr);
+
+    if (restored) {
+        CHECK(restored->name == "Still 1");
+        CHECK(restored->colorNodes.size() == 2);
+        CHECK(restored->colorNodes[0].lut == "C:/luts/a.cube");
+    }
+
+    // The pictures of a still are PNG files next to the project, and a PNG
+    // exported from a full frame keeps its size (OB-COLOR-007).
+    const std::vector<uint8_t> rgba1920x1080((size_t)1920 * 1080 * 4);
+    const std::vector<uint8_t> rgba3840x2160((size_t)3840 * 2160 * 4);
+    const std::vector<uint8_t> png1080 = media::encodePng(rgba1920x1080.data(), 1920, 1080);
+    const std::vector<uint8_t> png2160 = media::encodePng(rgba3840x2160.data(), 3840, 2160);
+    const std::filesystem::path pngDir = std::filesystem::temp_directory_path() / "QuickEditTests" / "stillimages";
+    std::filesystem::create_directories(pngDir);
+
+    CHECK(core::writeFileBytes(pngDir / "still-3.png", png1080));
+    int rw = 0;
+    int rh = 0;
+    CHECK(!media::readImage(pngDir / "still-3.png", rw, rh).empty());
+    CHECK(rw == 1920);
+    CHECK(rh == 1080);
+
+    CHECK(core::writeFileBytes(pngDir / "still-4.png", png2160));
+    CHECK(!media::readImage(pngDir / "still-4.png", rw, rh).empty());
+    CHECK(rw == 3840);
+    CHECK(rh == 2160);
+
+    CHECK(core::readFileBytes(pngDir / "missing-still.png").empty());
+    std::filesystem::remove_all(pngDir);
+
+    // Removing one, then all.
+    CHECK(loaded.removeStill(stillId));
+    CHECK(loaded.stills().empty());
+    CHECK(!loaded.removeStill(stillId));
+
+    const Id second = loaded.addStill(still).id;
+    CHECK(second != stillId);
+
+    loaded.clearStills();
+    CHECK(loaded.stills().empty());
+
+    std::filesystem::remove_all(folder);
+}
+
+
 void testEffectPresets()
 {
     CHECK(videoEffectInfo("grain") != nullptr);
@@ -1528,6 +1720,7 @@ int main()
     testSpeedAndTracks();
     testLoudness();
     testEffectPresets();
+    testGradesAndStills();
     testLutParsing();
     testLutInterpolation();
     testLutIdentity();

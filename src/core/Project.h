@@ -1,6 +1,7 @@
 #pragma once
 
 #include <core/Animation.h>
+#include <core/Color.h>
 #include <core/Json.h>
 #include <core/Lut.h>
 #include <core/Shaders.h>
@@ -624,6 +625,19 @@ namespace core
         LutInterpolation lutInterpolation() const { return _lutInterpolation; }
         void setLutInterpolation(LutInterpolation interpolation) { _lutInterpolation = interpolation; }
 
+        // The folder of LUTs of the color page (OB-COLOR-004), remembered
+        // with the project; empty until one is chosen.
+        const std::string& lutFolder() const { return _lutFolder; }
+        void setLutFolder(const std::string& folder) { _lutFolder = folder; }
+
+        // The stills of the gallery (OB-COLOR-007): kept with the project.
+        const std::vector<Still>& stills() const { return _stills; }
+        Still& addStill(Still still);                       // The id is given here.
+        bool removeStill(Id stillId);
+        void removeStills(const std::vector<Id>& stillIds);
+        void clearStills();
+        const Still* findStill(Id stillId) const;
+
         void save(const std::filesystem::path& filepath) const;
         void load(const std::filesystem::path& filepath);
 
@@ -641,6 +655,8 @@ namespace core
         std::vector<Sequence> _otherSequences;
         std::vector<Id> _sequenceOrder;
         LutInterpolation _lutInterpolation = LutInterpolation::Tetrahedral;
+        std::string _lutFolder;
+        std::vector<Still> _stills;
     };
 
 

@@ -1,4 +1,4 @@
-// The tools of the MCP server (app/McpServer.h): what an AI assistant can
+﻿// The tools of the MCP server (app/McpServer.h): what an AI assistant can
 // see and do in QuickEdit. They run on the main thread, between two frames,
 // on the project shown: each edit is a step of the history ("AI: ...").
 
@@ -10,13 +10,9 @@
 #include <core/Subtitles.h>
 #include <core/VideoEffects.h>
 
-#include <vkutils/Buffer.h>
+#include <media/StillImage.h>
 
-extern "C" {
-#include <libavcodec/avcodec.h>
-#include <libavutil/imgutils.h>
-#include <libswscale/swscale.h>
-}
+#include <vkutils/Buffer.h>
 
 #include <SDL3/SDL.h>
 
@@ -26,6 +22,7 @@ extern "C" {
 
 
 using namespace core;
+using media::encodePng;
 
 
 namespace {
@@ -123,54 +120,6 @@ bool parseColor(const std::string& text, Color& color)
     }
 }
 
-
-// RGBA pixels as a PNG, reduced to width (its shape kept).
-std::vector<uint8_t> encodePng(const uint8_t* rgba, int width, int height, int outWidth)
-{
-    outWidth = std::clamp(outWidth, 16, width);
-    const int outHeight = std::max(2, (int)std::lround((double)height * outWidth / width));
-    std::vector<uint8_t> png;
-
-    const AVCodec* codec = avcodec_find_encoder(AV_CODEC_ID_PNG);
-    AVCodecContext* context = codec ? avcodec_alloc_context3(codec) : nullptr;
-
-    if (!context) {
-        return png;
-    }
-
-    context->width = outWidth;
-    context->height = outHeight;
-    context->pix_fmt = AV_PIX_FMT_RGB24;
-    context->time_base = { 1, 25 };
-
-    AVFrame* frame = av_frame_alloc();
-    AVPacket* packet = av_packet_alloc();
-    SwsContext* sws = sws_getContext(width, height, AV_PIX_FMT_RGBA, outWidth, outHeight, AV_PIX_FMT_RGB24, SWS_AREA, nullptr, nullptr, nullptr);
-
-    frame->format = AV_PIX_FMT_RGB24;
-    frame->width = outWidth;
-    frame->height = outHeight;
-
-    if (sws && avcodec_open2(context, codec, nullptr) >= 0 && av_frame_get_buffer(frame, 0) >= 0) {
-        const uint8_t* source[4] = { rgba, nullptr, nullptr, nullptr };
-        const int sourceLines[4] = { width * 4, 0, 0, 0 };
-        sws_scale(sws, source, sourceLines, 0, height, frame->data, frame->linesize);
-
-        if (avcodec_send_frame(context, frame) >= 0 && avcodec_send_frame(context, nullptr) >= 0) {
-            while (avcodec_receive_packet(context, packet) >= 0) {
-                png.insert(png.end(), packet->data, packet->data + packet->size);
-                av_packet_unref(packet);
-            }
-        }
-    }
-
-    sws_freeContext(sws);
-    av_packet_free(&packet);
-    av_frame_free(&frame);
-    avcodec_free_context(&context);
-
-    return png;
-}
 
 
 // A tool: its name, what it does, its arguments (JSON schema properties)

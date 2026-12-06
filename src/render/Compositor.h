@@ -146,6 +146,10 @@ public:
     // option of the project, tetrahedral by default.
     void setLutInterpolation(core::LutInterpolation interpolation) { _lutInterpolation = interpolation; }
 
+    // False for a composition without the grade of the clips (a still of the
+    // gallery, without the grade).
+    void setGradeEnabled(bool enabled) { _gradeEnabled = enabled; }
+
     // Why a LUT of a node cannot be used (its file's error), empty when it
     // reads. Loads it when it was not yet.
     std::string lutError(const std::string& path);
@@ -252,6 +256,7 @@ private:
     VkPipelineLayout _lutPipelineLayout = VK_NULL_HANDLE;
     VkPipeline _lutPipeline = VK_NULL_HANDLE;
     core::LutInterpolation _lutInterpolation = core::LutInterpolation::Tetrahedral;
+    bool _gradeEnabled = true;
     std::map<std::string, LutData> _luts;
 
     struct PassTarget
