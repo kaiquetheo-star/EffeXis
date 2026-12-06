@@ -435,6 +435,7 @@ void GUI::cmdCompose(VkCommandBuffer commandBuffer)
 {
     // The previous frame is done with its resources (GUIBase waited for it).
     _compositor->beginFrame();
+    _compositor->setLutInterpolation(_project.lutInterpolation());
 
     const Sequence& sequence = _project.sequence();
 
@@ -711,6 +712,7 @@ void GUI::render(
 
     beginMainWindow();
     menuBar();
+    pageBar();
     toolbar();
     shortcuts();
 
@@ -734,11 +736,26 @@ void GUI::render(
 
     fileDragPreview();
 
-    mediaPanel();
+    // Page shell: mutually exclusive workspace chrome (OB-PAGE-001).
+    if (_page == AppPage::Media || _page == AppPage::Edit) {
+        mediaPanel();
+    }
     viewerPanel();
-    inspectorPanel();
-    timelinePanel();
-    keyframesPanel();
+    if (_page == AppPage::Edit || _page == AppPage::Color) {
+        inspectorPanel();
+    }
+    if (_page == AppPage::Edit) {
+        timelinePanel();
+    }
+    if (_page == AppPage::Edit || _page == AppPage::Color) {
+        keyframesPanel();
+    }
+    if (_page == AppPage::Color) {
+        colorPanel();
+    }
+    if (_page == AppPage::Deliver) {
+        deliverPanel();
+    }
 
     if (_testRecordSeconds > 0.0 && _recorder.isOpen()) {
         if (!_recorder.recording()) {
@@ -860,6 +877,7 @@ void GUI::dockLayout(ImGuiID dockSpaceId)
     ImGui::DockBuilderDockWindow("###Media", mediaNode);
     ImGui::DockBuilderDockWindow("###Viewer", viewerNode);
     ImGui::DockBuilderDockWindow("###Inspector", inspectorNode);
+    ImGui::DockBuilderDockWindow("###Color", inspectorNode);
     ImGui::DockBuilderDockWindow("###Timeline", timelineNode);
     ImGui::DockBuilderDockWindow("###Keyframes", timelineNode);
     ImGui::DockBuilderFinish(dockSpaceId);
@@ -989,7 +1007,7 @@ void GUI::menuBar()
             if (ImGui::MenuItem(tr(ICON_MD_DELETE_SWEEP " Ripple Delete"),    "Shift+Del", nullptr, hasSelection)) { deleteSelection(true); }
             ImGui::Separator();
 
-            if (ImGui::MenuItem(tr(ICON_MD_TEXT_FIELDS " Add Text"), "T")) { addText(); }
+            if (ImGui::MenuItem(tr(ICON_MD_TEXT_FIELDS " Add Text"), "Ctrl+T")) { addText(); }
 
             if (ImGui::BeginMenu(tr(ICON_MD_TITLE " Add Title"))) {
                 if (ImGui::MenuItem(tr(ICON_MD_MOVIE_FILTER " End Credits"))) { addTitle(TitlePreset::EndCredits); }
@@ -1071,6 +1089,14 @@ void GUI::menuBar()
                     if (ImGui::MenuItem(tr(info.label), info.shortcut, _timeline.tool() == info.tool)) { _timeline.setTool(info.tool); }
                 }
 
+                ImGui::EndMenu();
+            }
+
+            if (ImGui::BeginMenu(tr(ICON_MD_DASHBOARD " Workspace Page"))) {
+                if (ImGui::MenuItem(tr("Media"), "Shift+1", _page == AppPage::Media)) { setPage(AppPage::Media); }
+                if (ImGui::MenuItem(tr("Edit"), "Shift+2", _page == AppPage::Edit)) { setPage(AppPage::Edit); }
+                if (ImGui::MenuItem(tr("Color"), "Shift+3", _page == AppPage::Color)) { setPage(AppPage::Color); }
+                if (ImGui::MenuItem(tr("Deliver"), "Shift+4", _page == AppPage::Deliver)) { setPage(AppPage::Deliver); }
                 ImGui::EndMenu();
             }
 
@@ -1206,10 +1232,82 @@ void GUI::titlebarButtons()
 }
 
 
+void GUI::setPage(AppPage page)
+{
+    if (_page == page) {
+        return;
+    }
+
+    _page = page;
+
+    if (_page == AppPage::Color) {
+        _showEffectsTab = true;
+    }
+}
+
+
+void GUI::pageBar()
+{
+    const ImGuiStyle& style = ImGui::GetStyle();
+    const float buttonSize = ImGui::GetFontSize() + 2.0f * style.FramePadding.y;
+    const ImVec2 padding(style.ItemSpacing.x * 0.5f, style.FramePadding.y * 0.5f);
+
+    struct PageTab
+    {
+        AppPage page;
+        const char* icon;
+        const char* label;
+        const char* tip;
+    };
+
+    static const PageTab tabs[] = {
+        { AppPage::Media,   ICON_MD_VIDEO_LIBRARY,  "Media",   "Media pool and imports" },
+        { AppPage::Edit,    ICON_MD_MOVIE,          "Edit",    "Timeline editing" },
+        { AppPage::Color,   ICON_MD_PALETTE,        "Color",   "Looks and clip effects" },
+        { AppPage::Deliver, ICON_MD_MOVIE_CREATION, "Deliver", "Export the sequence" },
+    };
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, padding);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(style.ItemInnerSpacing.x, 0.0f));
+    ImGui::BeginChild(
+        "PageBar",
+        ImVec2(0.0f, buttonSize + 2.0f * padding.y),
+        ImGuiChildFlags_AlwaysUseWindowPadding,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse
+    );
+
+    for (const PageTab& tab : tabs) {
+        const bool active = (_page == tab.page);
+        if (active) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+        }
+
+        char label[64];
+        std::snprintf(label, sizeof(label), "%s %s", tab.icon, tr(tab.label));
+        if (ImGui::Button(label, ImVec2(0.0f, buttonSize))) {
+            setPage(tab.page);
+        }
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+            ImGui::SetTooltip("%s", tr(tab.tip));
+        }
+
+        if (active) {
+            ImGui::PopStyleColor();
+        }
+        ImGui::SameLine();
+    }
+
+    ImGui::NewLine();
+    ImGui::EndChild();
+    ImGui::PopStyleVar(2);
+}
+
+
 void GUI::toolbar()
 {
     const ImGuiStyle& style = ImGui::GetStyle();
     const bool hasSelection = !_selection.empty();
+    const bool editTools = (_page == AppPage::Edit);
 
     // Larger font for the icons.
     ImGui::PushFont(nullptr, style.FontSizeBase * 1.5f);
@@ -1235,7 +1333,7 @@ void GUI::toolbar()
     toolbarSeparator();
 
     if (toolbarButton(ICON_MD_LIBRARY_ADD, "Import Media...", "Ctrl+I", buttonSize)) { requestImportMedia(); }
-    if (toolbarButton(ICON_MD_MOVIE_CREATION, "Export Video...", "Ctrl+E", buttonSize)) { _requestExportPopup = true; }
+    if (toolbarButton(ICON_MD_MOVIE_CREATION, "Export Video...", "Ctrl+E", buttonSize)) { _requestExportPopup = true; setPage(AppPage::Deliver); }
     if (toolbarButton(ICON_MD_MIC, "Record Voice-Over...", "R", buttonSize, true, _showRecorder)) { _showRecorder = !_showRecorder; }
     if (toolbarButton(ICON_MD_SCREEN_SHARE, "Record Screen...", "Shift+R", buttonSize, true, _showScreenRecorder)) { _showScreenRecorder = !_showScreenRecorder; }
     if (toolbarButton(ICON_MD_DASHBOARD, "Record a Scene...", "Ctrl+Shift+R", buttonSize, true, _showSceneRecorder)) { _showSceneRecorder = !_showSceneRecorder; }
@@ -1245,19 +1343,21 @@ void GUI::toolbar()
     if (toolbarButton(ICON_MD_UNDO, "Undo", "Ctrl+Z", buttonSize, _history.canUndo())) { undo(); }
     if (toolbarButton(ICON_MD_REDO, "Redo", "Ctrl+Y", buttonSize, _history.canRedo())) { redo(); }
 
-    toolbarSeparator();
+    if (editTools) {
+        toolbarSeparator();
 
-    if (toolbarButton(ICON_MD_TEXT_FIELDS, "Add Text", "T", buttonSize))                             { addText(); }
-    if (toolbarButton(ICON_MD_PAUSE_CIRCLE, "Freeze Frame", "Shift+F", buttonSize))                  { freezeFrame(); }
-    if (toolbarButton(ICON_MD_COMPARE_ARROWS, "Add / Remove Transition", "Ctrl+D", buttonSize))      { toggleTransition(); }
+        if (toolbarButton(ICON_MD_TEXT_FIELDS, "Add Text", "Ctrl+T", buttonSize))                         { addText(); }
+        if (toolbarButton(ICON_MD_PAUSE_CIRCLE, "Freeze Frame", "Shift+F", buttonSize))                  { freezeFrame(); }
+        if (toolbarButton(ICON_MD_COMPARE_ARROWS, "Add / Remove Transition", "Ctrl+D", buttonSize))      { toggleTransition(); }
 
-    toolbarSeparator();
+        toolbarSeparator();
 
-    if (toolbarButton(ICON_MD_CONTENT_CUT, "Split at Playhead", "Ctrl+K", buttonSize))               { splitAtPlayhead(); }
-    if (toolbarButton(ICON_MD_DELETE,       "Delete",            "Del",       buttonSize, hasSelection)) { deleteSelection(false); }
-    if (toolbarButton(ICON_MD_DELETE_SWEEP, "Ripple Delete",     "Shift+Del", buttonSize, hasSelection)) { deleteSelection(true); }
-    if (toolbarButton(ICON_MD_VERTICAL_ALIGN_CENTER, "Snapping", "N", buttonSize, true, _timeline.snapping())) {
-        _timeline.setSnapping(!_timeline.snapping());
+        if (toolbarButton(ICON_MD_CONTENT_CUT, "Split at Playhead", "Ctrl+K", buttonSize))               { splitAtPlayhead(); }
+        if (toolbarButton(ICON_MD_DELETE,       "Delete (lift)",     "Del",       buttonSize, hasSelection)) { deleteSelection(false); }
+        if (toolbarButton(ICON_MD_DELETE_SWEEP, "Ripple Delete",     "Shift+Del", buttonSize, hasSelection)) { deleteSelection(true); }
+        if (toolbarButton(ICON_MD_VERTICAL_ALIGN_CENTER, "Snapping", "N", buttonSize, true, _timeline.snapping())) {
+            _timeline.setSnapping(!_timeline.snapping());
+        }
     }
 
     ImGui::PopFont();
@@ -1358,12 +1458,23 @@ void GUI::shortcuts()
             deleteSelection(true);
         }
     }
-    if (ImGui::Shortcut(ImGuiKey_N, global))           { _timeline.setSnapping(!_timeline.snapping()); }
-    if (ImGui::Shortcut(ImGuiKey_V, global))           { _timeline.setTool(TimelineView::Tool::Select); }
-    if (ImGui::Shortcut(ImGuiKey_C, global))           { _timeline.setTool(TimelineView::Tool::Blade); }
-    if (ImGui::Shortcut(ImGuiKey_Y, global))           { _timeline.setTool(TimelineView::Tool::Slip); }
-    if (ImGui::Shortcut(ImGuiKey_A, global))           { _timeline.setTool(TimelineView::Tool::SelectForward); }
-    if (ImGui::Shortcut(ImGuiKey_T, global))           { addText(); }
+    if (ImGui::Shortcut(ImGuiMod_Ctrl | ImGuiKey_T, global)) { addText(); }
+
+    // Page shell (OB-PAGE-001): Shift+1..4
+    if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_1, global)) { setPage(AppPage::Media); }
+    if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_2, global)) { setPage(AppPage::Edit); }
+    if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_3, global)) { setPage(AppPage::Color); }
+    if (ImGui::Shortcut(ImGuiMod_Shift | ImGuiKey_4, global)) { setPage(AppPage::Deliver); }
+
+    // Timeline tools and edit ops only on the Edit page (OB-TL-001).
+    if (_page == AppPage::Edit) {
+        if (ImGui::Shortcut(ImGuiKey_N, global)) { _timeline.setSnapping(!_timeline.snapping()); }
+        if (ImGui::Shortcut(ImGuiKey_V, global)) { _timeline.setTool(TimelineView::Tool::Select); }
+        if (ImGui::Shortcut(ImGuiKey_T, global)) { _timeline.setTool(TimelineView::Tool::Trim); }
+        if (ImGui::Shortcut(ImGuiKey_C, global)) { _timeline.setTool(TimelineView::Tool::Blade); }
+        if (ImGui::Shortcut(ImGuiKey_Y, global)) { _timeline.setTool(TimelineView::Tool::Slip); }
+        if (ImGui::Shortcut(ImGuiKey_A, global)) { _timeline.setTool(TimelineView::Tool::SelectForward); }
+    }
 
     if (ImGui::Shortcut(ImGuiKey_Enter, global) && _selection.size() >= 1) {
         const Clip* clip = _project.findClip(_selection.front());
@@ -4941,7 +5052,9 @@ const std::vector<GUI::TimelineToolInfo>& GUI::timelineTools()
 {
     static const std::vector<TimelineToolInfo> tools = {
         { TimelineView::Tool::Select, ICON_MD_NEAR_ME, "Select", "V",
-          "Select, move and trim the clips." },
+          "Select and move clips. Drag edges to trim, corners to fade." },
+        { TimelineView::Tool::Trim, ICON_MD_WIDTH_NORMAL, "Trim", "T",
+          "Trim only: drag a clip in or out point. No move." },
         { TimelineView::Tool::Blade, ICON_MD_CONTENT_CUT, "Blade", "C",
           "Cut a clip where clicked, with its linked clips. Shift: cut all the tracks." },
         { TimelineView::Tool::Slip, ICON_MD_SWAP_HORIZ, "Slip", "Y",
@@ -5822,6 +5935,30 @@ void GUI::applyExportPreset(int index)
 }
 
 
+void GUI::deliverPanel()
+{
+    if (!ImGui::Begin(tr("Deliver###Deliver"))) {
+        ImGui::End();
+        return;
+    }
+
+    const Sequence& sequence = _project.sequence();
+    ImGui::TextWrapped("%s", tr("Export the current sequence. Settings open in the export dialog."));
+    ImGui::Separator();
+    ImGui::Text("%s: %s", tr("Sequence"), sequence.name.c_str());
+    ImGui::Text("%s: %d x %d @ %.3g fps", tr("Format"), sequence.width, sequence.height, sequence.frameRate.toDouble());
+    ImGui::Text("%s: %.2f s", tr("Duration"), (double)sequence.duration() / (double)TicksPerSecond);
+
+    ImGui::Spacing();
+    if (ImGui::Button(tr(ICON_MD_MOVIE_CREATION " Export Video..."), ImVec2(-FLT_MIN, 0.0f))) {
+        _requestExportPopup = true;
+    }
+    ImGui::TextDisabled("%s", tr("Shortcut: Ctrl+E"));
+
+    ImGui::End();
+}
+
+
 void GUI::exportPopup()
 {
     if (std::exchange(_requestExportPopup, false)) {
@@ -6393,6 +6530,218 @@ void GUI::effectsTab()
 
     if (!edit.empty()) {
         commit(edit);
+    }
+}
+
+
+void GUI::colorPanel()
+{
+    if (!ImGui::Begin(tr("Color###Color"))) {
+        ImGui::End();
+        return;
+    }
+
+    Clip* clip = _selection.empty() ? nullptr : _project.findClip(_selection.front());
+    const bool media = clip && clip->kind == ClipKind::Media;
+
+    // The interpolation of the 3D LUTs: an option of the project
+    // (OB-COLOR-002), tetrahedral by default.
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%s", tr("LUT interpolation"));
+    ImGui::SetItemTooltip("%s", tr("How the values between the points of a 3D LUT are computed."));
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+
+    const bool tetrahedral = _project.lutInterpolation() == LutInterpolation::Tetrahedral;
+
+    if (ImGui::BeginCombo("##lutInterpolation", tetrahedral ? tr("Tetrahedral") : tr("Trilinear"))) {
+        if (ImGui::Selectable(tr("Tetrahedral"), tetrahedral)) {
+            _project.setLutInterpolation(LutInterpolation::Tetrahedral);
+            commit("Change LUT interpolation");
+        }
+
+        if (ImGui::Selectable(tr("Trilinear"), !tetrahedral)) {
+            _project.setLutInterpolation(LutInterpolation::Trilinear);
+            commit("Change LUT interpolation");
+        }
+
+        ImGui::EndCombo();
+    }
+
+    ImGui::Separator();
+
+    if (!media) {
+        ImGui::TextDisabled("%s", tr("Select a video clip."));
+        ImGui::End();
+        return;
+    }
+
+    const VideoEffectInfo* colorEffect = videoEffectInfo("color");
+    const Time localTime = std::clamp<Time>(_playhead - clip->start, 0, clip->duration);
+
+    std::string edit;
+    int removed = -1;
+    int picked = -2;    // -2: none, -1: a new node, else the node
+
+    ImGui::SeparatorText(tr(ICON_MD_ACCOUNT_TREE " Nodes"));
+
+    for (int i = 0; i < (int)clip->colorNodes.size(); i++) {
+        ColorNode& node = clip->colorNodes[(size_t)i];
+        ImGui::PushID(i);
+
+        bool enabled = node.enabled;
+
+        if (ImGui::Checkbox("##enabled", &enabled)) {
+            node.enabled = enabled;
+            edit = enabled ? "Enable node" : "Disable node";
+        }
+
+        ImGui::SameLine();
+        ImGui::Text("%s %d", tr("Node"), i + 1);
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - 3.f * ImGui::GetFrameHeight() - 2.f * ImGui::GetStyle().ItemSpacing.x);
+
+        if (ImGui::Button(ICON_MD_FOLDER_OPEN)) {
+            picked = i;
+        }
+
+        ImGui::SetItemTooltip("%s", tr("Set a LUT in this node"));
+
+        ImGui::SameLine();
+
+        ImGui::BeginDisabled(node.lut.empty());
+
+        if (ImGui::Button(ICON_MD_BACKSPACE)) {
+            node.lut.clear();
+            edit = "Clear LUT";
+        }
+
+        ImGui::EndDisabled();
+        ImGui::SetItemTooltip("%s", tr("Remove the LUT of this node"));
+        ImGui::SameLine();
+
+        if (ImGui::Button(ICON_MD_DELETE)) {
+            removed = i;
+        }
+
+        ImGui::SetItemTooltip("%s", tr("Remove this node"));
+
+        // The LUT of the node, and why it cannot be used (the node is off).
+        ImGui::TextDisabled("%s", node.lut.empty() ? tr("No LUT, the adjustment alone") : lutFileName(node.lut).c_str());
+
+        if (!node.lut.empty()) {
+            const std::string error = _compositor->lutError(node.lut);
+
+            if (!error.empty()) {
+                ImGui::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.f), ICON_MD_WARNING " %s", tr("The LUT cannot be read, the node is off."));
+                ImGui::SetItemTooltip("%s", error.c_str());
+            }
+        }
+
+        // The adjustment of the node: the parameters of the "color" effect.
+        if (colorEffect) {
+            ImGui::Indent();
+
+            for (size_t p = 0; p < node.adjustment.size() && p < colorEffect->parameters.size(); p++) {
+                const VideoEffectParameter& parameter = colorEffect->parameters[p];
+                const float scale = (parameter.displayScale != 0.f) ? parameter.displayScale : 1.f;
+
+                float shown = node.adjustment[p].at(localTime) * scale;
+
+                if (ImGui::DragFloat(parameter.name, &shown, 0.01f * scale, parameter.minimum * scale, parameter.maximum * scale, parameter.format)) {
+                    node.adjustment[p].set(localTime, shown / scale);
+                    edit = "Change node adjustment";
+                }
+            }
+
+            ImGui::Unindent();
+        }
+
+        ImGui::PopID();
+    }
+
+    if (ImGui::Button(tr(ICON_MD_ADD " Add node"))) {
+        clip->colorNodes.push_back(makeColorNode());
+        edit = "Add node";
+    }
+
+    ImGui::SameLine();
+
+    if (ImGui::Button(tr(ICON_MD_ADD_LINK " Append a LUT as a node"))) {
+        picked = -1;
+    }
+
+    if (removed >= 0) {
+        clip->colorNodes.erase(clip->colorNodes.begin() + (std::ptrdiff_t)removed);
+        edit = "Remove node";
+    }
+
+    if (picked != -2) {
+        requestLut(picked);
+    }
+
+    if (!edit.empty()) {
+        commit(edit);
+    }
+
+    ImGui::End();
+}
+
+
+void GUI::requestLut(int nodeIndex)
+{
+    _lutTarget = nodeIndex;
+
+    SDL_ShowOpenFileDialog(
+        GUI::onLutFile,           // callback
+        this,                     // userdata
+        window(),                 // parent window
+        lutFilters,
+        SDL_arraysize(lutFilters),
+        nullptr,                  // default location
+        false                     // allow_many
+    );
+}
+
+
+void SDLCALL GUI::onLutFile(void* userdata, const char* const* filelist, int filter)
+{
+    GUI* gui = reinterpret_cast<GUI*>(userdata);
+
+    if (gui && filelist && filelist[0]) {
+        gui->setLut(filelist[0]);
+    }
+}
+
+
+void GUI::setLut(const std::string& path)
+{
+    Clip* clip = _selection.empty() ? nullptr : _project.findClip(_selection.front());
+
+    if (!clip) {
+        return;
+    }
+
+    std::vector<ColorNode>& nodes = clip->colorNodes;
+
+    if (_lutTarget >= 0 && (size_t)_lutTarget < nodes.size()) {
+        // In the node picked: it replaces its LUT (OB-COLOR-005).
+        nodes[(size_t)_lutTarget].lut = path;
+        nodes[(size_t)_lutTarget].enabled = true;
+        commit("Set LUT");
+    }
+    else {
+        // A node of its own, at the end of the chain (OB-COLOR-005).
+        ColorNode node = makeColorNode();
+        node.lut = path;
+        nodes.push_back(std::move(node));
+        commit("Append LUT");
+    }
+
+    _lutTarget = -1;
+
+    // Read now, so that a malformed file is told at once (OB-COLOR-001).
+    if (const std::string error = _compositor->lutError(path); !error.empty()) {
+        setErrorMessage(lutFileName(path) + ": " + error);
     }
 }
 

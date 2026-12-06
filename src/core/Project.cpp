@@ -379,6 +379,54 @@ std::vector<VideoEffect> videoEffectsFromJson(const Json& json)
 }
 
 
+Json colorNodesToJson(const std::vector<ColorNode>& nodes)
+{
+    Json array = Json::array();
+
+    for (const ColorNode& node : nodes) {
+        Json entry = Json::object();
+        entry["enabled"] = node.enabled;
+
+        if (!node.lut.empty()) {
+            entry["lut"] = node.lut;
+        }
+
+        Json adjustment = Json::array();
+
+        for (const AnimatedValue& value : node.adjustment) {
+            adjustment.push_back(animatedToJson(value));
+        }
+
+        entry["adjustment"] = adjustment;
+        array.push_back(entry);
+    }
+
+    return array;
+}
+
+
+std::vector<ColorNode> colorNodesFromJson(const Json& json)
+{
+    std::vector<ColorNode> nodes;
+
+    for (const Json& entry : json.items()) {
+        ColorNode node = makeColorNode();
+        node.enabled = entry["enabled"].toBool(true);
+        node.lut = entry["lut"].toString();
+
+        const std::vector<Json> adjustment = entry["adjustment"].items();
+
+        for (size_t i = 0; i < node.adjustment.size() && i < adjustment.size(); i++) {
+            node.adjustment[i] = animatedFromJson(adjustment[i], node.adjustment[i].value);
+        }
+
+        nodes.push_back(std::move(node));
+    }
+
+    return nodes;
+}
+
+
 Json clipToJson(const Clip& clip)
 {
     Json json = Json::object();
@@ -466,6 +514,10 @@ Json clipToJson(const Clip& clip)
 
     if (!clip.videoEffects.empty()) {
         json["videoEffects"] = videoEffectsToJson(clip.videoEffects);
+    }
+
+    if (!clip.colorNodes.empty()) {
+        json["colorNodes"] = colorNodesToJson(clip.colorNodes);
     }
 
     if (!clip.effects.empty()) {
@@ -561,6 +613,7 @@ Clip clipFromJson(const Json& json)
     }
 
     clip.videoEffects = videoEffectsFromJson(json["videoEffects"]);
+    clip.colorNodes = colorNodesFromJson(json["colorNodes"]);
     clip.effects = slotsFromJson(json["effects"]);
 
     const Json& transition = json["transitionIn"];
@@ -2359,6 +2412,8 @@ Json Project::toJson(const std::filesystem::path& projectDir) const
     json["sequences"] = sequences;
     json["currentSequence"] = _sequence.id;
 
+    json["lutInterpolation"] = (_lutInterpolation == LutInterpolation::Trilinear) ? "trilinear" : "tetrahedral";
+
     return json;
 }
 
@@ -2469,6 +2524,8 @@ void Project::fromJson(const Json& json, const std::filesystem::path& projectDir
     }
 
     loaded._nextId = std::max<Id>((Id)json["nextId"].toInt(), maxId + 1);
+
+    loaded._lutInterpolation = (json["lutInterpolation"].toString() == "trilinear") ? LutInterpolation::Trilinear : LutInterpolation::Tetrahedral;
 
     for (Sequence& sequence : loadedSequences) {
         // Older files: sequences without ids.

@@ -135,6 +135,20 @@ private:
     // bar.
     void toolbar();
 
+    // Workspace pages (Media / Edit / Color / Deliver): mutually exclusive
+    // chrome; project and timeline state are kept across switches.
+    enum class AppPage
+    {
+        Media,
+        Edit,
+        Color,
+        Deliver
+    };
+
+    void pageBar();
+    void setPage(AppPage page);
+    AppPage page() const { return _page; }
+
     // Handles the keyboard shortcuts of the edit and playback commands. File
     // shortcuts are handled by GUIBase.
     void shortcuts();
@@ -147,6 +161,14 @@ private:
     void viewerPanel();
     void inspectorPanel();
     void timelinePanel();
+    void deliverPanel();
+    void colorPanel();
+
+    // A LUT picked for the color page: the node _lutTarget, or a new node
+    // after the others (-1).
+    void requestLut(int nodeIndex);
+    void setLut(const std::string& path);
+    int _lutTarget = -1;
 
     // Tabs of the inspector: the selected clip, the effects of its track.
     void clipTab();
@@ -438,6 +460,7 @@ private:
     static void SDLCALL onFileSave(void* userdata, const char* const* filelist, int filter);
     static void SDLCALL onFileImport(void* userdata, const char* const* filelist, int filter);
     static void SDLCALL onExportFile(void* userdata, const char* const* filelist, int filter);
+    static void SDLCALL onLutFile(void* userdata, const char* const* filelist, int filter);
 
     // ------------------------------------------------------------------------
     // State
@@ -796,6 +819,7 @@ private:
     bool _focusFolderName = false;
 
     TimelineView _timeline;
+    AppPage _page = AppPage::Edit;
     core::Time _playhead = 0;
     bool _playing = false;
 
@@ -848,6 +872,11 @@ private:
         { "Video", "mp4;mov;mkv;webm;avi;mxf;m4v" },
         { "Audio", "wav;mp3;flac;ogg;opus;aac;m4a;aiff;aif" },
         { "Image", "png;jpg;jpeg;bmp;tga;tif;tiff;exr;webp" },
+        { "All files", "*" }
+    };
+
+    static constexpr SDL_DialogFileFilter lutFilters[] = {
+        { "Cube LUT", "cube" },
         { "All files", "*" }
     };
 };

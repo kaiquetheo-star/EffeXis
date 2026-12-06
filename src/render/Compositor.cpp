@@ -10,6 +10,7 @@
 #include <shader/effect_film_look.frag.h>
 #include <shader/effect_glitch.frag.h>
 #include <shader/effect_grain.frag.h>
+#include <shader/effect_lut.frag.h>
 #include <shader/effect_pixelate.frag.h>
 #include <shader/effect_rgb_shift.frag.h>
 #include <shader/effect_sharpen.frag.h>
@@ -27,6 +28,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <filesystem>
 
 
 using namespace core;
@@ -89,6 +91,19 @@ struct EffectParameters
     float padding[3];
     float visible[4];   // The part not cropped, in texture coordinates
 };
+
+
+// Push constants of the LUT pass (shader/effect_lut.frag).
+struct LutParameters
+{
+    float inputScale[4];    // 1 / (domain max - min), per channel
+    float inputOffset[4];   // -min / (domain max - min), per channel
+    float sizes[4];         // x: entries per edge of the 3D, y: of the 1D, z: of the shaper, w: interpolation
+    float offsets[4];       // x: first float of the LUT, y: first float of the shaper
+    float limits[4];        // x: 1 to limit the input to [0, 1]
+};
+
+static_assert(sizeof(LutParameters) <= 128);
 
 
 // Placement of a layer: layer pixels (centered, y down) to sequence pixels.
@@ -230,12 +245,16 @@ Compositor::~Compositor()
     _atlas.reset();
     _atlasStaging.reset();
     _glyphBuffer.reset();
+    _luts.clear();
 
     vkDestroyDescriptorPool(device, _descriptorPool, nullptr);
     for (const auto& [type, pipeline] : _effectPipelines) {
         vkDestroyPipeline(device, pipeline, nullptr);
     }
 
+    vkDestroyPipeline(device, _lutPipeline, nullptr);
+    vkDestroyPipelineLayout(device, _lutPipelineLayout, nullptr);
+    vkDestroyDescriptorSetLayout(device, _lutSetLayout, nullptr);
     vkDestroyPipelineLayout(device, _effectPipelineLayout, nullptr);
 
     for (const auto& [code, pipeline] : _userPipelines) {
@@ -354,6 +373,31 @@ void Compositor::createPipelines(const GPU::PipelineCache& pipelineCache)
         effect(VideoEffectType::FilmLook, effect_film_look_frag, effect_film_look_frag_size);
     }
 
+    // The LUT of a node of the grade: the picture in, the entries of the LUT
+    // in a buffer (core/Lut.h), no blending.
+    {
+        const VkDescriptorSetLayoutBinding bindings[] = {
+            { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+            { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+        };
+
+        VkDescriptorSetLayoutCreateInfo layoutInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+        layoutInfo.bindingCount = C_ARRAY_SIZE(bindings);
+        layoutInfo.pBindings = bindings;
+        VK_THROW_IF_FAILED(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &_lutSetLayout));
+
+        const VkPushConstantRange pushConstants = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(LutParameters) };
+
+        VkPipelineLayoutCreateInfo pipelineLayoutInfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        pipelineLayoutInfo.setLayoutCount = 1;
+        pipelineLayoutInfo.pSetLayouts = &_lutSetLayout;
+        pipelineLayoutInfo.pushConstantRangeCount = 1;
+        pipelineLayoutInfo.pPushConstantRanges = &pushConstants;
+        VK_THROW_IF_FAILED(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &_lutPipelineLayout));
+
+        _lutPipeline = createPipeline(pipelineCache, _lutPipelineLayout, effect_vert, effect_vert_size, effect_lut_frag, effect_lut_frag_size, false);
+    }
+
     // Shaders of the user: generators (parameters only), transitions (the
     // two pictures). Their pipelines are made when first used.
     {
@@ -404,7 +448,7 @@ void Compositor::createPipelines(const GPU::PipelineCache& pipelineCache)
     // Sets of the frame, recycled by beginFrame().
     const VkDescriptorPoolSize poolSizes[] = {
         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, MaxSets * 7 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MaxLayers },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 * MaxSets },
     };
 
     VkDescriptorPoolCreateInfo poolInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -585,6 +629,88 @@ GPU::Image* Compositor::passTarget(uint32_t width, uint32_t height)
 }
 
 
+const GPU::Image* Compositor::cmdApplyNode(VkCommandBuffer commandBuffer, const ColorNode& node, const GPU::Image* source, uint32_t width, uint32_t height, Time time)
+{
+    // Its LUT: a malformed file leaves the whole node off, with the reason
+    // the interface shows (OB-COLOR-001).
+    const LutData* lut = nullptr;
+
+    if (!node.lut.empty()) {
+        const LutData& data = lutData(node.lut);
+
+        if (!data.error.empty()) {
+            return source;
+        }
+
+        lut = &data;
+    }
+
+    // The adjustment, with the shader of the "color" effect: only when it
+    // changes something.
+    bool changes = false;
+
+    if (const VideoEffectInfo* info = videoEffectInfo("color")) {
+        for (size_t i = 0; i < node.adjustment.size() && i < info->parameters.size(); i++) {
+            if (node.adjustment[i].animated() || node.adjustment[i].value != info->parameters[i].defaultValue) {
+                changes = true;
+                break;
+            }
+        }
+    }
+
+    if (changes) {
+        EffectParameters parameters = {};
+        parameters.visible[2] = 1.f;
+        parameters.visible[3] = 1.f;
+        parameters.pixelScale = 1.f;
+        parameters.texel[0] = 1.f / (float)width;
+        parameters.texel[1] = 1.f / (float)height;
+
+        for (size_t i = 0; i < node.adjustment.size() && i < 8; i++) {
+            (i < 4 ? parameters.a[i] : parameters.b[i - 4]) = node.adjustment[i].at(time);
+        }
+
+        const VkDescriptorSet set = allocateSet(_layerSetLayout);
+
+        if (set) {
+            GPU::Image* target = passTarget(width, height);
+
+            const VkDescriptorImageInfo imageInfo = { _sampler, source->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+            VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            write.dstSet = set;
+            write.dstBinding = 0;
+            write.descriptorCount = 1;
+            write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            write.pImageInfo = &imageInfo;
+            vkUpdateDescriptorSets(_device.device(), 1, &write, 0, nullptr);
+
+            cmdBeginPass(commandBuffer, target, false);
+
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            const auto found = _effectPipelines.find(VideoEffectType::ColorCorrection);
+
+            if (found != _effectPipelines.end()) {
+                pipeline = found->second;
+            }
+
+            vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+            vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, _effectPipelineLayout, 0, 1, &set, 0, nullptr);
+            vkCmdPushConstants(commandBuffer, _effectPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(parameters), &parameters);
+            vkCmdDraw(commandBuffer, 4, 1, 0, 0);
+
+            cmdEndPass(commandBuffer, target);
+            source = target;
+        }
+    }
+
+    if (lut) {
+        source = cmdApplyLut(commandBuffer, *lut, source, width, height);
+    }
+
+    return source;
+}
+
+
 const GPU::Image* Compositor::cmdApplyEffects(VkCommandBuffer commandBuffer, const Layer& layer, uint32_t layoutWidth, uint32_t layoutHeight)
 {
     // The effects of the clip, then those of its track; the ones on.
@@ -604,6 +730,30 @@ const GPU::Image* Compositor::cmdApplyEffects(VkCommandBuffer commandBuffer, con
 
     const GPU::Image* source = layer.image;
 
+    // The grade of the clip: its nodes in series, before the effects
+    // (OB-COLOR-011).
+    bool graded = false;
+
+    for (const ColorNode& node : layer.clip->colorNodes) {
+        if (node.enabled) {
+            graded = true;
+            break;
+        }
+    }
+
+    if (effects.empty() && !graded) {
+        return source;
+    }
+
+    const uint32_t width = source->width();
+    const uint32_t height = source->height();
+
+    for (const ColorNode& node : layer.clip->colorNodes) {
+        if (node.enabled) {
+            source = cmdApplyNode(commandBuffer, node, source, width, height, layer.localTime);
+        }
+    }
+
     if (effects.empty()) {
         return source;
     }
@@ -611,8 +761,6 @@ const GPU::Image* Compositor::cmdApplyEffects(VkCommandBuffer commandBuffer, con
     // Distances in pixels of the sequence, before the transform: in pixels
     // of the picture through its fit in the frame.
     const float fit = fitScale(layer.clip->fit, (float)layoutWidth, (float)layoutHeight, (float)layer.width, (float)layer.height);
-    const uint32_t width = source->width();
-    const uint32_t height = source->height();
 
     for (const auto& [effect, time] : effects) {
         const VideoEffectInfo& info = *effect->info();
@@ -1544,6 +1692,99 @@ std::string Compositor::shaderError(const std::string& shaderId) const
 {
     const auto it = _shaderErrors.find(shaderId);
     return (it != _shaderErrors.end()) ? it->second : std::string();
+}
+
+
+const Compositor::LutData& Compositor::lutData(const std::string& path)
+{
+    LutData& data = _luts[path];
+
+    if (data.loaded) {
+        return data;
+    }
+
+    data.loaded = true;
+    data.lut = lutFromCubeFile(std::filesystem::u8path(path), data.error);
+
+    if (!data.lut.valid() || !data.error.empty()) {
+        // Malformed: the node of the LUT stays off, with the reason.
+        data.error = data.error.empty() ? std::string("empty LUT") : data.error;
+        data.lut = Lut();
+        return data;
+    }
+
+    // The entries for the shader, which reads them as floats.
+    const VkDeviceSize size = (VkDeviceSize)data.lut.entries.size() * sizeof(float);
+    data.buffer = std::make_unique<GPU::Buffer>("LUT entries", _device, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    data.buffer->bind();
+    std::memcpy(data.buffer->mappedMemory(), data.lut.entries.data(), (size_t)size);
+
+    return data;
+}
+
+
+std::string Compositor::lutError(const std::string& path)
+{
+    if (path.empty()) {
+        return {};
+    }
+
+    return lutData(path).error;
+}
+
+
+const GPU::Image* Compositor::cmdApplyLut(VkCommandBuffer commandBuffer, const LutData& data, const GPU::Image* source, uint32_t width, uint32_t height)
+{
+    if (!data.buffer) {
+        return source;
+    }
+
+    const Lut& lut = data.lut;
+    const VkDescriptorSet set = allocateSet(_lutSetLayout);
+
+    if (!set) {
+        return source;
+    }
+
+    GPU::Image* target = passTarget(width, height);
+
+    const VkDescriptorImageInfo imageInfo = { _sampler, source->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    const VkDescriptorBufferInfo bufferInfo = { data.buffer->buffer(), 0, data.buffer->size() };
+
+    const VkWriteDescriptorSet writes[] = {
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imageInfo, nullptr, nullptr },
+        { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bufferInfo, nullptr },
+    };
+
+    vkUpdateDescriptorSets(_device.device(), C_ARRAY_SIZE(writes), writes, 0, nullptr);
+
+    LutParameters parameters = {};
+
+    for (int channel = 0; channel < 3; channel++) {
+        const float range = lut.domainMax[(size_t)channel] - lut.domainMin[(size_t)channel];
+        parameters.inputScale[channel] = (range != 0.f) ? 1.f / range : 0.f;
+        parameters.inputOffset[channel] = (range != 0.f) ? -lut.domainMin[(size_t)channel] / range : 0.f;
+    }
+
+    parameters.sizes[0] = (float)lut.size3D;
+    parameters.sizes[1] = (float)lut.size1D;
+    parameters.sizes[2] = lut.shaper ? (float)lut.size1D : 0.f;
+    parameters.sizes[3] = (_lutInterpolation == LutInterpolation::Tetrahedral) ? 1.f : 0.f;
+    parameters.offsets[0] = (float)lut.lutOffset();
+    parameters.offsets[1] = (float)lut.shaperOffset();
+    parameters.limits[0] = 1.f;
+
+    cmdBeginPass(commandBuffer, target, false);
+
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, _lutPipeline);
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, _lutPipelineLayout, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(commandBuffer, _lutPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(parameters), &parameters);
+    vkCmdDraw(commandBuffer, 4, 1, 0, 0);
+
+    cmdEndPass(commandBuffer, target);
+
+    return target;
 }
 
 

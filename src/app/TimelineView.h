@@ -162,6 +162,7 @@ public:
     enum class Tool
     {
         Select,
+        Trim,
         Blade,
         Slip,
         SelectForward

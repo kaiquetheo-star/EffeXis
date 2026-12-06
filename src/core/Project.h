@@ -2,6 +2,7 @@
 
 #include <core/Animation.h>
 #include <core/Json.h>
+#include <core/Lut.h>
 #include <core/Shaders.h>
 #include <core/Text.h>
 #include <core/Time.h>
@@ -302,6 +303,10 @@ namespace core
         // (video), or on its sound (audio, in processing order).
         std::vector<VideoEffect> videoEffects;
         std::vector<EffectSlot> effects;
+
+        // The grade of the clip (OB-COLOR-011): nodes in series, each with a
+        // LUT and an adjustment, applied to its picture before the effects.
+        std::vector<ColorNode> colorNodes;
 
         Time end() const { return start + duration; }
 
@@ -614,6 +619,11 @@ namespace core
         Json toJson(const std::filesystem::path& projectDir) const;
         void fromJson(const Json& json, const std::filesystem::path& projectDir);
 
+        // The interpolation of the 3D LUTs of the nodes, for the whole
+        // project (OB-COLOR-002): tetrahedral unless chosen otherwise.
+        LutInterpolation lutInterpolation() const { return _lutInterpolation; }
+        void setLutInterpolation(LutInterpolation interpolation) { _lutInterpolation = interpolation; }
+
         void save(const std::filesystem::path& filepath) const;
         void load(const std::filesystem::path& filepath);
 
@@ -630,6 +640,7 @@ namespace core
         Sequence _sequence;
         std::vector<Sequence> _otherSequences;
         std::vector<Id> _sequenceOrder;
+        LutInterpolation _lutInterpolation = LutInterpolation::Tetrahedral;
     };
 
 

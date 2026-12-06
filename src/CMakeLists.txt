@@ -41,6 +41,7 @@ set(SHADERS
     shader/effect_film_look.frag
     shader/effect_glitch.frag
     shader/effect_grain.frag
+    shader/effect_lut.frag
     shader/effect_pixelate.frag
     shader/effect_rgb_shift.frag
     shader/effect_sharpen.frag
@@ -66,6 +67,7 @@ add_library(QuickEditCore STATIC
     core/History.cpp
     core/Json.cpp
     core/Layers.cpp
+    core/Lut.cpp
     core/Paths.cpp
     core/Project.cpp
     core/Shaders.cpp

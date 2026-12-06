@@ -3,6 +3,7 @@
 #include <render/FontLibrary.h>
 
 #include <audio/Mixer.h>
+#include <core/Lut.h>
 #include <core/Project.h>
 
 #include <vkutils/Buffer.h>
@@ -141,6 +142,14 @@ public:
     // empty when it works.
     std::string shaderError(const std::string& shaderId) const;
 
+    // The interpolation of the 3D LUTs of the nodes (OB-COLOR-002); the
+    // option of the project, tetrahedral by default.
+    void setLutInterpolation(core::LutInterpolation interpolation) { _lutInterpolation = interpolation; }
+
+    // Why a LUT of a node cannot be used (its file's error), empty when it
+    // reads. Loads it when it was not yet.
+    std::string lutError(const std::string& path);
+
     // The compiler messages of a shader being written, empty when it
     // compiles (nothing is kept).
     static std::string checkShader(const core::ShaderDef& shader);
@@ -156,6 +165,25 @@ private:
     // The picture of a layer through its effects (the picture itself
     // without any), in the shader read only layout.
     const GPU::Image* cmdApplyEffects(VkCommandBuffer commandBuffer, const Layer& layer, uint32_t layoutWidth, uint32_t layoutHeight);
+
+    // A LUT read from its file, with the buffer the shader reads; loaded
+    // once (its error is kept when it cannot be).
+    struct LutData
+    {
+        core::Lut lut;
+        std::string error;
+        bool loaded = false;
+        std::unique_ptr<GPU::Buffer> buffer;
+    };
+
+    // A node of the grade of a clip on its picture: its adjustment, then its
+    // LUT. Returns the picture through it.
+    const GPU::Image* cmdApplyNode(VkCommandBuffer commandBuffer, const core::ColorNode& node, const GPU::Image* source, uint32_t width, uint32_t height, core::Time time);
+
+    // The picture through a LUT, into a new pass target.
+    const GPU::Image* cmdApplyLut(VkCommandBuffer commandBuffer, const LutData& data, const GPU::Image* source, uint32_t width, uint32_t height);
+
+    const LutData& lutData(const std::string& path);
 
     // An image of a size for a pass, free until the next frame.
     GPU::Image* passTarget(uint32_t width, uint32_t height);
@@ -220,6 +248,11 @@ private:
     VkPipeline _textPipeline = VK_NULL_HANDLE;
     VkPipelineLayout _effectPipelineLayout = VK_NULL_HANDLE;
     std::map<core::VideoEffectType, VkPipeline> _effectPipelines;
+    VkDescriptorSetLayout _lutSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout _lutPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline _lutPipeline = VK_NULL_HANDLE;
+    core::LutInterpolation _lutInterpolation = core::LutInterpolation::Tetrahedral;
+    std::map<std::string, LutData> _luts;
 
     struct PassTarget
     {

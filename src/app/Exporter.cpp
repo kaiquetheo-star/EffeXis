@@ -469,6 +469,7 @@ void Exporter::exportVideo()
     GpuWork gpu(device, _context.queueFamily);
     FontLibrary fonts(_context.defaultFont, false);
     Compositor compositor(device, *_context.pipelineCache, fonts, false);
+    compositor.setLutInterpolation(_project.lutInterpolation());
     Nv12Converter converter(device, *_context.pipelineCache);
 
     // Decoders by layer key (track, slot and nesting, see LayerRequest):

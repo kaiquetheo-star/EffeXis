@@ -10,6 +10,7 @@
 #include <core/EffectPresets.h>
 #include <core/History.h>
 #include <core/Layers.h>
+#include <core/Lut.h>
 #include <core/TextEdit.h>
 #include <core/Json.h>
 #include <core/Project.h>
@@ -1046,6 +1047,427 @@ void testSpeedAndTracks()
 }
 
 
+void testLutParsing()
+{
+    // A 3D LUT of 2 points per edge: black and white.
+    const std::string cube =
+        "# A comment\n"
+        "TITLE \"Test\"\n"
+        "LUT_3D_SIZE 2\n"
+        "DOMAIN_MIN 0.0 0.0 0.0\n"
+        "DOMAIN_MAX 1.0 1.0 1.0\n"
+        "0.0 0.0 0.0\n"
+        "1.0 0.0 0.0\n"
+        "0.0 1.0 0.0\n"
+        "1.0 1.0 0.0\n"
+        "0.0 0.0 1.0\n"
+        "1.0 0.0 1.0\n"
+        "0.0 1.0 1.0\n"
+        "1.0 1.0 1.0\n";
+
+    std::string error;
+    Lut lut;
+    CHECK(lut.readCube(cube, error));
+    CHECK(error.empty());
+    CHECK(lut.valid());
+    CHECK(lut.title == "Test");
+    CHECK(lut.size3D == 2);
+    CHECK(lut.size1D == 0);
+    CHECK(!lut.shaper);
+    CHECK(lut.entries.size() == 8 * 3);
+
+    // A file with a byte order mark and Windows line endings.
+    const std::string bom = "\xEF\xBB\xBF" "TITLE \"Bom\"\r\n# comment\r\nLUT_1D_SIZE 2\r\n0 0 0\r\n1 1 1\r\n";
+    Lut marked;
+    CHECK(marked.readCube(bom, error));
+    CHECK(marked.title == "Bom");
+    CHECK(marked.size1D == 2);
+    CHECK(marked.valid());
+
+    // The corners, through the interpolation.
+    const std::array<float, 3> white = lut.apply({ 1.f, 1.f, 1.f }, LutInterpolation::Tetrahedral);
+    CHECK(std::abs(white[0] - 1.f) < 1e-6f && std::abs(white[1] - 1.f) < 1e-6f && std::abs(white[2] - 1.f) < 1e-6f);
+
+    const std::array<float, 3> red = lut.apply({ 1.f, 0.f, 0.f }, LutInterpolation::Trilinear);
+    CHECK(std::abs(red[0] - 1.f) < 1e-6f && std::abs(red[1]) < 1e-6f);
+
+    // A domain of 0 to 2: 1.0 is read as the middle.
+    const std::string domain =
+        "LUT_1D_SIZE 3\n"
+        "DOMAIN_MIN 0 0 0\n"
+        "DOMAIN_MAX 2 2 2\n"
+        "0 0 0\n"
+        "0.5 0.5 0.5\n"
+        "1 1 1\n";
+
+    CHECK(lut.readCube(domain, error));
+    CHECK(lut.size1D == 3);
+    CHECK(lut.size3D == 0);
+
+    const std::array<float, 3> middle = lut.apply({ 1.f, 1.f, 1.f }, LutInterpolation::Tetrahedral);
+    CHECK(std::abs(middle[0] - 0.5f) < 1e-6f && std::abs(middle[1] - 0.5f) < 1e-6f && std::abs(middle[2] - 0.5f) < 1e-6f);
+
+    // A 1D shaper before a 3D LUT: the 1D first, then its 3D.
+    const std::string shaper =
+        "LUT_1D_SIZE 2\n"
+        "LUT_3D_SIZE 2\n"
+        "0 0 0\n"
+        "1 1 1\n"
+        "0 0 0\n"
+        "1 0 0\n"
+        "0 1 0\n"
+        "1 1 0\n"
+        "0 0 1\n"
+        "1 0 1\n"
+        "0 1 1\n"
+        "1 1 1\n";
+
+    CHECK(lut.readCube(shaper, error));
+    CHECK(lut.shaper);
+    CHECK(lut.size1D == 2);
+    CHECK(lut.size3D == 2);
+    CHECK(lut.lutOffset() == 6);
+    CHECK(lut.shaperOffset() == 0);
+
+    // A truncated file: an error, not a LUT.
+    std::string truncated = cube;
+    truncated.resize(truncated.rfind("1.0 1.0 1.0\n"));
+    CHECK(!lut.readCube(truncated, error));
+    CHECK(!error.empty());
+    CHECK(!lut.valid());
+
+    // Not a LUT at all.
+    CHECK(!lut.readCube("hello world", error));
+    CHECK(!error.empty());
+    CHECK(!lut.valid());
+
+    // Missing from the disk.
+    CHECK(lutFromCubeFile("C:/nowhere/missing.cube", error).valid() == false);
+    CHECK(!error.empty());
+}
+
+
+// A trilinear interpolation of a grid written for the tests: the reference
+// the CPU implementation is compared with.
+std::array<double, 3> referenceTrilinear(const std::vector<float>& entries, int size, const std::array<double, 3>& p)
+{
+    const int last = size - 1;
+    const int i0 = std::clamp((int)std::floor(p[0] * last), 0, last - 1);
+    const int i1 = std::clamp((int)std::floor(p[1] * last), 0, last - 1);
+    const int i2 = std::clamp((int)std::floor(p[2] * last), 0, last - 1);
+
+    const double fr = std::clamp(p[0] * last - i0, 0.0, 1.0);
+    const double fg = std::clamp(p[1] * last - i1, 0.0, 1.0);
+    const double fb = std::clamp(p[2] * last - i2, 0.0, 1.0);
+
+    std::array<double, 3> out = {};
+
+    for (int dr = 0; dr < 2; dr++) {
+        for (int dg = 0; dg < 2; dg++) {
+            for (int db = 0; db < 2; db++) {
+                const double weight = (dr ? fr : 1.0 - fr) * (dg ? fg : 1.0 - fg) * (db ? fb : 1.0 - fb);
+                const size_t entry = 3 * (((size_t)(i2 + db) * size + (i1 + dg)) * size + (i0 + dr));
+
+                for (int channel = 0; channel < 3; channel++) {
+                    out[(size_t)channel] += weight * entries[entry + (size_t)channel];
+                }
+            }
+        }
+    }
+
+    return out;
+}
+
+
+// The value of a point of a cube by barycentric coordinates inside each of
+// the six tetrahedra: the point belongs to one, and its weights are found by
+// solving three equations (a derivation of its own, not the order of the
+// fractions).
+std::array<double, 3> referenceTetrahedral(const std::vector<float>& entries, int size, const std::array<double, 3>& p)
+{
+    static const int tetrahedra[6][4][3] = {
+        { { 0, 0, 0 }, { 1, 0, 0 }, { 1, 1, 0 }, { 1, 1, 1 } },
+        { { 0, 0, 0 }, { 1, 0, 0 }, { 1, 0, 1 }, { 1, 1, 1 } },
+        { { 0, 0, 0 }, { 0, 0, 1 }, { 1, 0, 1 }, { 1, 1, 1 } },
+        { { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 1 }, { 1, 1, 1 } },
+        { { 0, 0, 0 }, { 0, 1, 0 }, { 0, 1, 1 }, { 1, 1, 1 } },
+        { { 0, 0, 0 }, { 0, 1, 0 }, { 1, 1, 0 }, { 1, 1, 1 } },
+    };
+
+    const int last = size - 1;
+    const double x = std::clamp(p[0], 0.0, 1.0) * last;
+    const double y = std::clamp(p[1], 0.0, 1.0) * last;
+    const double z = std::clamp(p[2], 0.0, 1.0) * last;
+
+    const int i0 = std::clamp((int)std::floor(x), 0, last - 1);
+    const int i1 = std::clamp((int)std::floor(y), 0, last - 1);
+    const int i2 = std::clamp((int)std::floor(z), 0, last - 1);
+
+    const std::array<double, 3> local = { x - i0, y - i1, z - i2 };
+
+    for (const auto& tetrahedron : tetrahedra) {
+        // The three edges from the first vertex; the weights solve
+        // local = w1 * e1 + w2 * e2 + w3 * e3.
+        const std::array<double, 3> e1 = { (double)(tetrahedron[1][0] - tetrahedron[0][0]),
+            (double)(tetrahedron[1][1] - tetrahedron[0][1]), (double)(tetrahedron[1][2] - tetrahedron[0][2]) };
+        const std::array<double, 3> e2 = { (double)(tetrahedron[2][0] - tetrahedron[0][0]),
+            (double)(tetrahedron[2][1] - tetrahedron[0][1]), (double)(tetrahedron[2][2] - tetrahedron[0][2]) };
+        const std::array<double, 3> e3 = { (double)(tetrahedron[3][0] - tetrahedron[0][0]),
+            (double)(tetrahedron[3][1] - tetrahedron[0][1]), (double)(tetrahedron[3][2] - tetrahedron[0][2]) };
+
+        // Cramer's rule on the 3x3 matrix of the edges.
+        const auto det = [](const std::array<double, 3>& a, const std::array<double, 3>& b, const std::array<double, 3>& c) {
+            return a[0] * (b[1] * c[2] - b[2] * c[1]) - a[1] * (b[0] * c[2] - b[2] * c[0]) + a[2] * (b[0] * c[1] - b[1] * c[0]);
+        };
+
+        const double d = det(e1, e2, e3);
+
+        if (std::abs(d) < 1e-12) {
+            continue;
+        }
+
+        const double w1 = det(local, e2, e3) / d;
+        const double w2 = det(e1, local, e3) / d;
+        const double w3 = det(e1, e2, local) / d;
+        const double w0 = 1.0 - w1 - w2 - w3;
+
+        if (w0 < -1e-9 || w1 < -1e-9 || w2 < -1e-9 || w3 < -1e-9) {
+            continue;
+        }
+
+        const double weights[4] = { w0, w1, w2, w3 };
+        std::array<double, 3> out = {};
+
+        for (int corner = 0; corner < 4; corner++) {
+            const size_t entry = 3 * (((size_t)(i2 + tetrahedron[corner][2]) * size + (i1 + tetrahedron[corner][1])) * size
+                + (i0 + tetrahedron[corner][0]));
+
+            for (int channel = 0; channel < 3; channel++) {
+                out[(size_t)channel] += weights[corner] * entries[entry + (size_t)channel];
+            }
+        }
+
+        return out;
+    }
+
+    return {};
+}
+
+
+void testLutInterpolation()
+{
+    // A grid of 3 points per edge, with values that bend the interior.
+    const int size = 3;
+    std::vector<float> entries((size_t)size * size * size * 3, 0.f);
+
+    for (int b = 0; b < size; b++) {
+        for (int g = 0; g < size; g++) {
+            for (int r = 0; r < size; r++) {
+                const double rr = r / (double)(size - 1);
+                const double gg = g / (double)(size - 1);
+                const double bb = b / (double)(size - 1);
+                const size_t entry = 3 * (((size_t)b * size + g) * size + r);
+                entries[entry] = (float)(0.5 * rr + 0.5 * rr * gg);
+                entries[entry + 1] = (float)(0.5 * gg + 0.5 * bb);
+                entries[entry + 2] = (float)(0.5 * bb + 0.5 * rr);
+            }
+        }
+    }
+
+    Lut lut;
+    lut.size3D = size;
+    lut.size1D = 0;
+    lut.entries = entries;
+
+    // The points of the grid: the two interpolations give the value there.
+    for (int b = 0; b < size; b++) {
+        for (int g = 0; g < size; g++) {
+            for (int r = 0; r < size; r++) {
+                const std::array<float, 3> point = { (float)r / (size - 1), (float)g / (size - 1), (float)b / (size - 1) };
+                const std::array<float, 3> trilinear = lut.apply(point, LutInterpolation::Trilinear);
+                const std::array<float, 3> tetrahedral = lut.apply(point, LutInterpolation::Tetrahedral);
+                const size_t entry = 3 * (((size_t)b * size + g) * size + r);
+
+                for (int channel = 0; channel < 3; channel++) {
+                    CHECK(std::abs(trilinear[(size_t)channel] - entries[entry + (size_t)channel]) < 1e-6f);
+                    CHECK(std::abs(tetrahedral[(size_t)channel] - entries[entry + (size_t)channel]) < 1e-6f);
+                }
+            }
+        }
+    }
+
+    // Between the points: the two differ, and both follow the references.
+    double largestDifference = 0.0;
+
+    for (int sample = 1; sample <= 500; sample++) {
+        const std::array<float, 3> point = { 0.05f + 0.0017f * (float)(sample % 500), 0.06f + 0.0013f * (float)((sample * 7) % 500),
+            0.07f + 0.0011f * (float)((sample * 13) % 500) };
+
+        const std::array<float, 3> trilinear = lut.apply(point, LutInterpolation::Trilinear);
+        const std::array<float, 3> tetrahedral = lut.apply(point, LutInterpolation::Tetrahedral);
+
+        const std::array<double, 3> pointDouble = { point[0], point[1], point[2] };
+        const std::array<double, 3> referenceTri = referenceTrilinear(entries, size, pointDouble);
+        const std::array<double, 3> referenceTetra = referenceTetrahedral(entries, size, pointDouble);
+
+        for (int channel = 0; channel < 3; channel++) {
+            CHECK(std::abs(trilinear[(size_t)channel] - referenceTri[(size_t)channel]) < 1e-5);
+            CHECK(std::abs(tetrahedral[(size_t)channel] - referenceTetra[(size_t)channel]) < 1e-5);
+            largestDifference = std::max(largestDifference, (double)std::abs(trilinear[(size_t)channel] - tetrahedral[(size_t)channel]));
+        }
+    }
+
+    CHECK(largestDifference > 1e-4);
+
+    // Continuous: a step along a line never jumps.
+    double largestStep = 0.0;
+    std::array<float, 3> before = lut.apply({ 0.1f, 0.2f, 0.3f }, LutInterpolation::Tetrahedral);
+
+    for (int step = 1; step <= 1000; step++) {
+        const float t = (float)step / 1000.f;
+        const std::array<float, 3> point = { 0.1f + 0.8f * t, 0.2f + 0.3f * t, 0.3f + 0.5f * t };
+        const std::array<float, 3> value = lut.apply(point, LutInterpolation::Tetrahedral);
+
+        for (int channel = 0; channel < 3; channel++) {
+            largestStep = std::max(largestStep, (double)std::abs(value[(size_t)channel] - before[(size_t)channel]));
+        }
+
+        before = value;
+    }
+
+    CHECK(largestStep < 0.02);
+}
+
+
+// An identity LUT of a .cube text, one point a line.
+std::string identityCube(int size, bool oneD)
+{
+    std::string text = oneD ? "LUT_1D_SIZE " + std::to_string(size) + "\n" : "LUT_3D_SIZE " + std::to_string(size) + "\n";
+    char line[96];
+
+    if (oneD) {
+        for (int i = 0; i < size; i++) {
+            const double value = i / (double)(size - 1);
+            std::snprintf(line, sizeof(line), "%.9f %.9f %.9f\n", value, value, value);
+            text += line;
+        }
+
+        return text;
+    }
+
+    for (int b = 0; b < size; b++) {
+        for (int g = 0; g < size; g++) {
+            for (int r = 0; r < size; r++) {
+                std::snprintf(line, sizeof(line), "%.9f %.9f %.9f\n", r / (double)(size - 1), g / (double)(size - 1), b / (double)(size - 1));
+                text += line;
+            }
+        }
+    }
+
+    return text;
+}
+
+
+void testLutIdentity()
+{
+    constexpr float Limit = 1.f / 1024.f;
+
+    // A 3D identity LUT of 33 points per edge, both interpolations.
+    std::string error;
+    Lut lut;
+    CHECK(lut.readCube(identityCube(33, false), error));
+    CHECK(lut.valid());
+
+    for (const LutInterpolation interpolation : { LutInterpolation::Trilinear, LutInterpolation::Tetrahedral }) {
+        float largest = 0.f;
+
+        for (int sample = 0; sample < 2000; sample++) {
+            const std::array<float, 3> point = { 0.001f + 0.00049f * (float)(sample % 1999), 0.003f + 0.00047f * (float)((sample * 3) % 1999),
+                0.007f + 0.00043f * (float)((sample * 11) % 1999) };
+
+            const std::array<float, 3> value = lut.apply(point, interpolation);
+
+            for (int channel = 0; channel < 3; channel++) {
+                largest = std::max(largest, std::abs(value[(size_t)channel] - point[(size_t)channel]));
+            }
+        }
+
+        CHECK(largest < Limit);
+    }
+
+    // A 1D identity LUT.
+    CHECK(lut.readCube(identityCube(1024, true), error));
+    CHECK(lut.valid());
+
+    float largest = 0.f;
+
+    for (int sample = 0; sample < 2000; sample++) {
+        const std::array<float, 3> point = { 0.001f + 0.00049f * (float)(sample % 1999), 0.003f + 0.00047f * (float)((sample * 3) % 1999),
+            0.007f + 0.00043f * (float)((sample * 11) % 1999) };
+
+        const std::array<float, 3> value = lut.apply(point, LutInterpolation::Tetrahedral);
+
+        for (int channel = 0; channel < 3; channel++) {
+            largest = std::max(largest, std::abs(value[(size_t)channel] - point[(size_t)channel]));
+        }
+    }
+
+    CHECK(largest < Limit);
+}
+
+
+void testColorNodes()
+{
+    Project project;
+    CHECK(project.lutInterpolation() == LutInterpolation::Tetrahedral);
+
+    const Id media = project.importMedia("C:/media/clip.mp4");
+    const Id clipId = project.addClip(media, project.sequence().videoTracks[0].id, 0);
+    CHECK(clipId != InvalidId);
+
+    Clip* clip = project.findClip(clipId);
+    CHECK(clip != nullptr);
+
+    ColorNode node = makeColorNode();
+    CHECK(node.enabled);
+    CHECK(node.lut.empty());
+    CHECK(node.adjustment.size() == 6);
+    node.lut = "C:/luts/look.cube";
+    node.enabled = false;
+    node.adjustment[0].value = 0.25f;
+    clip->colorNodes.push_back(node);
+
+    ColorNode second = makeColorNode();
+    clip->colorNodes.push_back(second);
+    CHECK(clip->colorNodes.size() == 2);
+
+    project.setLutInterpolation(LutInterpolation::Trilinear);
+
+    const Json json = project.toJson({});
+    CHECK(json["lutInterpolation"].toString() == "trilinear");
+
+    Project loaded;
+    loaded.fromJson(Json::parse(json.dump()), {});
+
+    CHECK(loaded.lutInterpolation() == LutInterpolation::Trilinear);
+
+    const Clip* restored = loaded.findClip(clipId);
+    CHECK(restored != nullptr);
+    CHECK(restored->colorNodes.size() == 2);
+
+    if (restored && restored->colorNodes.size() == 2) {
+        CHECK(!restored->colorNodes[0].enabled);
+        CHECK(restored->colorNodes[0].lut == "C:/luts/look.cube");
+        CHECK(std::abs(restored->colorNodes[0].adjustment[0].value - 0.25f) < 1e-6f);
+        CHECK(restored->colorNodes[1].enabled);
+        CHECK(restored->colorNodes[1].lut.empty());
+    }
+
+    project.setLutInterpolation(LutInterpolation::Tetrahedral);
+    CHECK(project.toJson({})["lutInterpolation"].toString() == "tetrahedral");
+}
+
+
 void testEffectPresets()
 {
     CHECK(videoEffectInfo("grain") != nullptr);
@@ -1106,6 +1528,10 @@ int main()
     testSpeedAndTracks();
     testLoudness();
     testEffectPresets();
+    testLutParsing();
+    testLutInterpolation();
+    testLutIdentity();
+    testColorNodes();
 
     try {
         testDecodeAndMix();

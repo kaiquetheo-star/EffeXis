@@ -558,8 +558,14 @@ TimelineView::Result TimelineView::draw(Project& project, Time& playhead, std::v
         ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
     }
 
-    // The other tools than Select do not trim, nor change the fades.
-    if (_tool != Tool::Select && hoveredMode != DragMode::None) {
+    // Trim tool: only in/out edges. Select: trim, fades, move. Other tools:
+    // body drag becomes Move (blade/slip/select-forward handle their own clicks).
+    if (_tool == Tool::Trim) {
+        if (hoveredMode != DragMode::TrimStart && hoveredMode != DragMode::TrimEnd) {
+            hoveredMode = DragMode::None;
+        }
+    }
+    else if (_tool != Tool::Select && hoveredMode != DragMode::None) {
         hoveredMode = DragMode::Move;
     }
 
@@ -634,7 +640,7 @@ TimelineView::Result TimelineView::draw(Project& project, Time& playhead, std::v
         if (mouse.y < _tracksTop && mouse.x >= _timelineLeft) {
             _dragMode = DragMode::Scrub;
         }
-        else if (_tool != Tool::Select && mouse.x >= _timelineLeft && mouse.y >= _tracksTop) {
+        else if (_tool != Tool::Select && _tool != Tool::Trim && mouse.x >= _timelineLeft && mouse.y >= _tracksTop) {
             toolClick = true;
 
             if (toolPressed(project, hoveredClip, hoveredRow, mouse, selection)) {
@@ -2115,6 +2121,10 @@ bool TimelineView::toolPressed(Project& project, const Clip* hoveredClip, const 
 
             return false;
         }
+
+        case Tool::Select:
+        case Tool::Trim:
+            return false;
 
         default:
             return false;
