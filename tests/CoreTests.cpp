@@ -12,6 +12,7 @@
 #include <core/Layers.h>
 #include <core/Color.h>
 #include <core/Lut.h>
+#include <core/Ocio.h>
 #include <core/TextEdit.h>
 #include <core/Json.h>
 #include <core/Project.h>
@@ -1695,6 +1696,650 @@ void testEffectPresets()
     CHECK(roundTrip["format"].toString() == "EffeXis project");
 }
 
+
+void testColorManagement()
+{
+    // The default of a new project: not managed, with the default spaces and
+    // gammas.
+    Project project;
+    const ColorManagement defaultManagement = project.colorManagement();
+    CHECK(!defaultManagement.managed);
+    CHECK(defaultManagement.timeline.space == ColorSpace::Rec709);
+    CHECK(defaultManagement.timeline.gamma == ColorGamma::Gamma24);
+    CHECK(defaultManagement.output.space == ColorSpace::Rec709);
+    CHECK(defaultManagement.output.gamma == ColorGamma::Gamma24);
+    CHECK(defaultManagement.display.space == ColorSpace::Rec709);
+    CHECK(defaultManagement.display.gamma == ColorGamma::Gamma24);
+
+    // The not managed mode keeps the picture as it is (OB-COLOR-009).
+    float in[3] = { 0.5f, 0.25f, 0.125f };
+    float out[3] = { 0.0f, 0.0f, 0.0f };
+    CHECK(colorTransform(defaultManagement, ColorSpace::Rec709, ColorGamma::Gamma24, ColorSpace::Rec2020, ColorGamma::Gamma24, in, out));
+    CHECK(out[0] == in[0]);
+    CHECK(out[1] == in[1]);
+    CHECK(out[2] == in[2]);
+
+    ColorManagement management = defaultManagement;
+    management.managed = true;
+
+    // The same space and gamma: identity.
+    CHECK(colorTransform(management, ColorSpace::Rec709, ColorGamma::Gamma24, ColorSpace::Rec709, ColorGamma::Gamma24, in, out));
+    CHECK(std::abs(out[0] - in[0]) < 1e-6f);
+    CHECK(std::abs(out[1] - in[1]) < 1e-6f);
+    CHECK(std::abs(out[2] - in[2]) < 1e-6f);
+
+    // The gamma of the transform: from Gamma 2.2 to Gamma 2.4 a picture
+    // changes.
+    CHECK(colorTransform(management, ColorSpace::Rec709, ColorGamma::Gamma22, ColorSpace::Rec709, ColorGamma::Gamma24, in, out));
+    CHECK(out[0] != in[0]);
+
+    // The round trip through another space: the same picture comes back.
+    float converted[3];
+    CHECK(colorTransform(management, ColorSpace::Rec709, ColorGamma::Gamma24, ColorSpace::Rec2020, ColorGamma::Gamma24, in, converted));
+    float back[3];
+    CHECK(colorTransform(management, ColorSpace::Rec2020, ColorGamma::Gamma24, ColorSpace::Rec709, ColorGamma::Gamma24, converted, back));
+    CHECK(std::abs(back[0] - in[0]) < 1e-4f);
+    CHECK(std::abs(back[1] - in[1]) < 1e-4f);
+    CHECK(std::abs(back[2] - in[2]) < 1e-4f);
+
+    // The spaces and gammas of the chain: the timeline is Rec.2020 with Gamma
+    // 2.2, the output P3-D65 with Gamma 2.6, the display sRGB with sRGB.
+    management.timeline.space = ColorSpace::Rec2020;
+    management.timeline.gamma = ColorGamma::Gamma22;
+    management.output.space = ColorSpace::P3D65;
+    management.output.gamma = ColorGamma::Gamma26;
+    management.display.space = ColorSpace::Srgb;
+    management.display.gamma = ColorGamma::Srgb;
+
+    // The color management is remembered with the project, and the round trip
+    // of the file keeps it.
+    CHECK(management.timeline.space == ColorSpace::Rec2020);
+    CHECK(management.timeline.gamma == ColorGamma::Gamma22);
+    CHECK(management.output.space == ColorSpace::P3D65);
+    CHECK(management.output.gamma == ColorGamma::Gamma26);
+    CHECK(management.display.space == ColorSpace::Srgb);
+    CHECK(management.display.gamma == ColorGamma::Srgb);
+
+    const Json json = project.toJson({});
+    CHECK(json["colorScience"].toString() == "unmanaged");
+    CHECK(json["timelineColorSpace"].toString() == "rec709");
+    CHECK(json["timelineGamma"].toString() == "gamma24");
+
+    Project managedProject;
+    ColorManagement managed = defaultManagement;
+    managed.managed = true;
+    managed.timeline.space = ColorSpace::Rec2020;
+    managed.timeline.gamma = ColorGamma::Gamma22;
+    managed.output.space = ColorSpace::P3D65;
+    managed.output.gamma = ColorGamma::Gamma26;
+    managed.display.space = ColorSpace::Srgb;
+    managed.display.gamma = ColorGamma::Srgb;
+    managedProject.setColorManagement(managed);
+    const Json managedJson = managedProject.toJson({});
+    CHECK(managedJson["colorScience"].toString() == "managed");
+    CHECK(managedJson["timelineColorSpace"].toString() == "rec2020");
+    CHECK(managedJson["timelineGamma"].toString() == "gamma22");
+    CHECK(managedJson["outputColorSpace"].toString() == "p3d65");
+    CHECK(managedJson["outputGamma"].toString() == "gamma26");
+    CHECK(managedJson["displayColorSpace"].toString() == "srgb");
+    CHECK(managedJson["displayGamma"].toString() == "srgb");
+
+    Project reloaded;
+    reloaded.fromJson(Json::parse(managedJson.dump()), {});
+    const ColorManagement reloadedManagement = reloaded.colorManagement();
+    CHECK(reloadedManagement.managed);
+    CHECK(reloadedManagement.timeline.space == ColorSpace::Rec2020);
+    CHECK(reloadedManagement.timeline.gamma == ColorGamma::Gamma22);
+    CHECK(reloadedManagement.output.space == ColorSpace::P3D65);
+    CHECK(reloadedManagement.output.gamma == ColorGamma::Gamma26);
+    CHECK(reloadedManagement.display.space == ColorSpace::Srgb);
+    CHECK(reloadedManagement.display.gamma == ColorGamma::Srgb);
+
+    // The file version of the new projects, and the upgrade of the old ones:
+    // a project without the fields reads as not managed.
+    CHECK(Project::FileVersion == 2);
+    Project old;
+    old.fromJson(Json::parse(R"({"format":"EffeXis project","version":1,"nextId":1,"media":[],"sequence":{"id":1,"name":"S","width":1280,"height":720,"frameRate":{"num":30,"den":1},"sampleRate":48000,"videoTracks":[{"id":2,"name":"V1","type":"video","clips":[]}],"soundTracks":[{"id":3,"name":"S1","type":"sound","clips":[]}],"audioTracks":[],"subtitleTracks":[]}})"), {});
+    CHECK(!old.colorManagement().managed);
+}
+
+
+// OB-COLOR-009, phases 1 and 2: the spaces, the transfer functions of the HDR,
+// the tone and gamut mapping, the entry of a clip and the output of a render.
+void testColorSpacesAndHdr()
+{
+    // BT.2087: Rec.709 to Rec.2020, the matrix of the standard (tolerance
+    // 1e-3).
+    float matrix[9];
+    CHECK(colorTransformMatrix(ColorSpace::Rec709, ColorSpace::Rec2020, matrix));
+    const float published[9] = {
+        0.6274f, 0.3293f, 0.0433f,
+        0.0691f, 0.9195f, 0.0114f,
+        0.0164f, 0.0880f, 0.8956f
+    };
+    for (int i = 0; i < 9; i++) {
+        CHECK(std::abs(matrix[i] - published[i]) < 1e-3f);
+    }
+
+    // White stays white in every pair of spaces.
+    const ColorSpace spaces[5] = { ColorSpace::Linear, ColorSpace::Srgb, ColorSpace::Rec709, ColorSpace::Rec2020, ColorSpace::P3D65 };
+    for (ColorSpace from : spaces) {
+        for (ColorSpace to : spaces) {
+            float m[9];
+            CHECK(colorTransformMatrix(from, to, m));
+            for (int row = 0; row < 3; row++) {
+                CHECK(std::abs(m[row * 3] + m[row * 3 + 1] + m[row * 3 + 2] - 1.f) < 1e-4f);
+            }
+        }
+    }
+
+    // The round trip of each pair of spaces and of transfer functions comes
+    // back within 1/1024 (a color inside the gamut of all of them).
+    const ColorGamma gammas[7] = { ColorGamma::Linear, ColorGamma::Gamma22, ColorGamma::Gamma24, ColorGamma::Gamma26, ColorGamma::Srgb, ColorGamma::Pq, ColorGamma::Hlg };
+    const float samples[4][3] = { { 0.5f, 0.25f, 0.125f }, { 0.9f, 0.8f, 0.7f }, { 0.05f, 0.4f, 0.3f }, { 0.2f, 0.2f, 0.2f } };
+
+    ColorManagement management;
+    management.managed = true;
+
+    int roundTripFailures = 0;
+
+    for (ColorSpace a : spaces) {
+        for (ColorSpace b : spaces) {
+            for (ColorGamma ga : gammas) {
+                for (ColorGamma gb : gammas) {
+                    for (const auto& sample : samples) {
+                        // A color of Rec.709, in the space and gamma of a.
+                        float start[3];
+                        CHECK(colorTransform(management, ColorSpace::Rec709, ColorGamma::Gamma24, a, ga, sample, start));
+
+                        float there[3];
+                        float back[3];
+                        CHECK(colorTransform(management, a, ga, b, gb, start, there));
+                        CHECK(colorTransform(management, b, gb, a, ga, there, back));
+
+                        for (int i = 0; i < 3; i++) {
+                            if (!(std::abs(back[i] - start[i]) < 1.f / 1024.f)) {
+                                if (roundTripFailures++ < 5) {
+                                    std::printf("round trip %s/%s -> %s/%s: %f vs %f\n", colorSpaceName(a).c_str(), colorGammaName(ga).c_str(), colorSpaceName(b).c_str(), colorGammaName(gb).c_str(), back[i], start[i]);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    CHECK(roundTripFailures == 0);
+
+    // PQ (SMPTE ST 2084, BT.2100): known points of the curve, 1.0 being the
+    // diffuse white of 203 nits.
+    {
+        const auto pqSignalOf = [](float nits) {
+            const float linear[3] = { nits / DiffuseWhiteNits, nits / DiffuseWhiteNits, nits / DiffuseWhiteNits };
+            float signal[3];
+            transferEncode(ColorGamma::Pq, ColorSpace::Rec2020, linear, signal);
+            return signal[0];
+        };
+
+        CHECK(std::abs(pqSignalOf(100.f) - 0.5081f) < 1e-3f);
+        CHECK(std::abs(pqSignalOf(203.f) - 0.5807f) < 1e-3f);
+        CHECK(std::abs(pqSignalOf(1000.f) - 0.7518f) < 1e-3f);
+        CHECK(std::abs(pqSignalOf(10000.f) - 1.f) < 1e-4f);
+        // The curve of the standard does not end exactly at 0 (about 7e-7).
+        CHECK(pqSignalOf(0.f) < 1e-5f);
+
+        const float peak[3] = { 1.f, 1.f, 1.f };
+        float linear[3];
+        transferDecode(ColorGamma::Pq, ColorSpace::Rec2020, peak, linear);
+        CHECK(std::abs(linear[0] * DiffuseWhiteNits - 10000.f) < 1.f);
+    }
+
+    // HLG (BT.2100): the signal 0.5 is a scene light of 1/12, the full
+    // signal is the 1000 nits of the nominal display, and the signal 0.75 is
+    // the reference white of the BT.2408 (203 nits).
+    {
+        const float half[3] = { 0.5f, 0.5f, 0.5f };
+        float scene[3];
+        transferDecode(ColorGamma::Hlg, ColorSpace::Rec2020, half, scene);
+        // Display light of a grey of scene light 1/12: 1000 * (1/12)^1.2.
+        CHECK(std::abs(scene[0] * DiffuseWhiteNits - 1000.f * std::pow(1.f / 12.f, 1.2f)) < 0.05f);
+
+        const float full[3] = { 1.f, 1.f, 1.f };
+        transferDecode(ColorGamma::Hlg, ColorSpace::Rec2020, full, scene);
+        CHECK(std::abs(scene[0] * DiffuseWhiteNits - 1000.f) < 1.f);
+
+        const float white[3] = { 0.75f, 0.75f, 0.75f };
+        transferDecode(ColorGamma::Hlg, ColorSpace::Rec2020, white, scene);
+        CHECK(std::abs(scene[0] * DiffuseWhiteNits - DiffuseWhiteNits) < 2.f);
+
+        // And back.
+        float signal[3];
+        transferEncode(ColorGamma::Hlg, ColorSpace::Rec2020, scene, signal);
+        CHECK(std::abs(signal[0] - 0.75f) < 1e-4f);
+    }
+
+    // The sRGB curve of the IEC 61966-2-1: 0.5 of the signal is 0.2140 linear.
+    {
+        const float half[3] = { 0.5f, 0.5f, 0.5f };
+        float linear[3];
+        transferDecode(ColorGamma::Srgb, ColorSpace::Srgb, half, linear);
+        CHECK(std::abs(linear[0] - 0.2140f) < 1e-3f);
+    }
+
+    // The tone mapping (BT.2390): the peak of the source goes to the peak of
+    // the target, what is under the knee does not move, and the curve rises.
+    CHECK(std::abs(toneMapNits(1000.f, 1000.f, 203.f) - 203.f) < 1.f);
+    CHECK(std::abs(toneMapNits(50.f, 1000.f, 203.f) - 50.f) < 0.1f);
+    CHECK(toneMapNits(500.f, 1000.f, 203.f) < 203.f);
+    CHECK(toneMapNits(500.f, 1000.f, 203.f) > toneMapNits(300.f, 1000.f, 203.f));
+    // A target as high as the source: nothing changes.
+    CHECK(toneMapNits(800.f, 1000.f, 1000.f) == 800.f);
+
+    {
+        ColorTransformSpec spec;
+        spec.from = { ColorSpace::Rec2020, ColorGamma::Linear };
+        spec.to = { ColorSpace::Rec2020, ColorGamma::Linear };
+
+        const float bright[3] = { 1000.f / DiffuseWhiteNits, 500.f / DiffuseWhiteNits, 100.f / DiffuseWhiteNits };
+        float out[3];
+
+        // Off: nothing changes.
+        CHECK(colorTransformPixel(spec, bright, out));
+        CHECK(std::abs(out[0] - bright[0]) < 1e-6f && std::abs(out[1] - bright[1]) < 1e-6f && std::abs(out[2] - bright[2]) < 1e-6f);
+
+        // On: the peak channel at the peak of the target, the ratios kept.
+        spec.toneMapping = true;
+        spec.toneInputNits = 1000.f;
+        spec.toneOutputNits = 203.f;
+        CHECK(colorTransformPixel(spec, bright, out));
+        CHECK(std::abs(out[0] - 1.f) < 0.01f);
+        CHECK(std::abs(out[1] / out[0] - bright[1] / bright[0]) < 1e-4f);
+
+        // The gamut mapping: green of Rec.2020 in Rec.709 has negative
+        // channels. None keeps them, the clip takes them to 0, the
+        // compression keeps the luminance and ends inside the gamut.
+        ColorTransformSpec gamut;
+        gamut.from = { ColorSpace::Rec2020, ColorGamma::Linear };
+        gamut.to = { ColorSpace::Rec709, ColorGamma::Linear };
+        const float green[3] = { 0.f, 1.f, 0.f };
+
+        CHECK(colorTransformPixel(gamut, green, out));
+        CHECK(out[0] < 0.f && out[2] < 0.f);
+        const float luminanceBefore = 0.2126f * out[0] + 0.7152f * out[1] + 0.0722f * out[2];
+
+        gamut.gamut = GamutMapping::Clip;
+        CHECK(colorTransformPixel(gamut, green, out));
+        CHECK(out[0] == 0.f && out[2] == 0.f && out[1] > 0.f);
+
+        gamut.gamut = GamutMapping::Compress;
+        CHECK(colorTransformPixel(gamut, green, out));
+        CHECK(out[0] >= 0.f && out[1] >= 0.f && out[2] >= 0.f);
+        CHECK(std::abs(0.2126f * out[0] + 0.7152f * out[1] + 0.0722f * out[2] - luminanceBefore) < 1e-3f);
+    }
+
+    // The entry of a clip (OB-COLOR-009c): it follows the project, the media
+    // or the choice of the user; a media that declares nothing follows the
+    // project.
+    {
+        ColorManagement project;
+        project.managed = true;
+        project.timeline = { ColorSpace::Rec709, ColorGamma::Gamma24 };
+
+        ClipColorInput input;
+        ColorSpaceGamma entry = resolveClipInput(project, input, "bt2020", "smpte2084");
+        CHECK(entry.space == ColorSpace::Rec709 && entry.gamma == ColorGamma::Gamma24);
+
+        input.mode = ColorInputMode::Media;
+        entry = resolveClipInput(project, input, "bt2020", "smpte2084");
+        CHECK(entry.space == ColorSpace::Rec2020 && entry.gamma == ColorGamma::Pq);
+        entry = resolveClipInput(project, input, "bt2020", "arib-std-b67");
+        CHECK(entry.space == ColorSpace::Rec2020 && entry.gamma == ColorGamma::Hlg);
+        entry = resolveClipInput(project, input, "smpte432", "iec61966-2-1");
+        CHECK(entry.space == ColorSpace::P3D65 && entry.gamma == ColorGamma::Srgb);
+
+        // Nothing declared: the project.
+        entry = resolveClipInput(project, input, "", "");
+        CHECK(entry.space == project.timeline.space && entry.gamma == project.timeline.gamma);
+
+        // Only the primaries declared: the transfer follows the project.
+        entry = resolveClipInput(project, input, "bt2020", "");
+        CHECK(entry.space == ColorSpace::Rec2020 && entry.gamma == project.timeline.gamma);
+
+        // A name this program does not know: the project.
+        entry = resolveClipInput(project, input, "film", "log100");
+        CHECK(entry.space == project.timeline.space && entry.gamma == project.timeline.gamma);
+
+        input.mode = ColorInputMode::Manual;
+        input.manual = { ColorSpace::P3D65, ColorGamma::Gamma26 };
+        entry = resolveClipInput(project, input, "bt2020", "smpte2084");
+        CHECK(entry.space == ColorSpace::P3D65 && entry.gamma == ColorGamma::Gamma26);
+    }
+
+    // The project keeps all of it: the mapping, the render output, the entry
+    // of a clip and what the media declares.
+    {
+        Project project;
+        const Id media = project.importMedia("C:/media/hdr.mov");
+        const Id clipId = project.addClip(media, project.sequence().videoTracks[0].id, 0);
+        CHECK(clipId != InvalidId);
+
+        MediaItem* item = project.findMedia(media);
+        CHECK(item != nullptr);
+        if (item) {
+            item->colorPrimaries = "bt2020";
+            item->colorTransfer = "smpte2084";
+        }
+
+        Clip* clip = project.findClip(clipId);
+        CHECK(clip != nullptr);
+        if (clip) {
+            clip->colorInput.mode = ColorInputMode::Manual;
+            clip->colorInput.manual = { ColorSpace::P3D65, ColorGamma::Hlg };
+        }
+
+        ColorManagement withMapping;
+        withMapping.managed = true;
+        withMapping.toneMapping = true;
+        withMapping.toneInputNits = 4000.f;
+        withMapping.toneOutputNits = 600.f;
+        withMapping.gamut = GamutMapping::Compress;
+        withMapping.renderOverride = true;
+        withMapping.renderOutput = { ColorSpace::Rec2020, ColorGamma::Pq };
+        project.setColorManagement(withMapping);
+
+        // The render uses its own output, the project keeps its one.
+        CHECK(withMapping.renderTarget().space == ColorSpace::Rec2020);
+        CHECK(withMapping.output.space == ColorSpace::Rec709);
+
+        Project loaded;
+        loaded.fromJson(Json::parse(project.toJson({}).dump()), {});
+
+        const ColorManagement restored = loaded.colorManagement();
+        CHECK(restored.managed);
+        CHECK(restored.toneMapping);
+        CHECK(restored.toneInputNits == 4000.f && restored.toneOutputNits == 600.f);
+        CHECK(restored.gamut == GamutMapping::Compress);
+        CHECK(restored.renderOverride);
+        CHECK(restored.renderOutput.space == ColorSpace::Rec2020 && restored.renderOutput.gamma == ColorGamma::Pq);
+        CHECK(restored.output.space == ColorSpace::Rec709 && restored.output.gamma == ColorGamma::Gamma24);
+
+        const Clip* restoredClip = loaded.findClip(clipId);
+        CHECK(restoredClip != nullptr);
+        if (restoredClip) {
+            CHECK(restoredClip->colorInput.mode == ColorInputMode::Manual);
+            CHECK(restoredClip->colorInput.manual.space == ColorSpace::P3D65 && restoredClip->colorInput.manual.gamma == ColorGamma::Hlg);
+        }
+
+        const MediaItem* restoredItem = loaded.findMedia(media);
+        CHECK(restoredItem != nullptr);
+        if (restoredItem) {
+            CHECK(restoredItem->colorPrimaries == "bt2020" && restoredItem->colorTransfer == "smpte2084");
+        }
+
+        // A project without any of it: the defaults.
+        Project plain;
+        const Json plainJson = plain.toJson({});
+        CHECK(!plainJson.contains("toneMapping") && !plainJson.contains("gamutMapping") && !plainJson.contains("renderOverride"));
+        Project plainLoaded;
+        plainLoaded.fromJson(Json::parse(plainJson.dump()), {});
+        CHECK(!plainLoaded.colorManagement().toneMapping);
+        CHECK(plainLoaded.colorManagement().gamut == GamutMapping::None);
+        CHECK(!plainLoaded.colorManagement().renderOverride);
+    }
+
+    // The not managed mode changes no pixel, whatever the mapping asks.
+    {
+        ColorManagement unmanaged;
+        unmanaged.toneMapping = true;
+        unmanaged.gamut = GamutMapping::Compress;
+        const float in[3] = { 0.9f, 0.1f, 0.4f };
+        float out[3];
+        CHECK(colorTransform(unmanaged, ColorSpace::Rec709, ColorGamma::Gamma24, ColorSpace::Rec2020, ColorGamma::Pq, in, out));
+        CHECK(out[0] == in[0] && out[1] == in[1] && out[2] == in[2]);
+    }
+}
+
+// OB-COLOR-009e and the ACES mode: OpenColorIO configs, OCIO nodes baked in
+// LUTs, the ACES versions, the entry (IDT) and the output (ODT).
+void testOcioAndAces()
+{
+    CHECK(ocioAvailable());
+
+    // A config that does not exist: an error, no exception, no LUT.
+    {
+        const OcioInfo missing = ocioDescribe("C:/QuickEditTests/does-not-exist/config.ocio");
+        CHECK(!missing.ok);
+        CHECK(!missing.error.empty());
+
+        std::string error;
+        const Lut lut = ocioBakeColorSpace("C:/QuickEditTests/does-not-exist/config.ocio", "a", "b", 17, error);
+        CHECK(!lut.valid());
+        CHECK(!error.empty());
+
+        float in[3] = { 0.5f, 0.5f, 0.5f };
+        float out[3];
+        std::string transformError;
+        CHECK(!ocioTransformRgb("C:/QuickEditTests/does-not-exist/config.ocio", "a", "b", in, out, transformError));
+        CHECK(!transformError.empty());
+
+        // A built-in config that does not exist too.
+        CHECK(!ocioDescribe("ocio://no-such-config").ok);
+    }
+
+    // The default config, and the configs of the two ACES versions.
+    const OcioInfo defaults = ocioDescribe("ocio://default");
+    CHECK(defaults.ok);
+    CHECK(!defaults.colorSpaces.empty());
+
+    // ACES 2.0 has no built-in config in OpenColorIO 2.4: without its config
+    // file the mode says so (an error, no exception).
+    {
+        CHECK(acesConfigName(20).empty());
+        ColorManagement noFile;
+        noFile.managed = true;
+        noFile.aces = true;
+        noFile.acesVersion = 20;
+        std::string error;
+        CHECK(!acesBakeOutput(noFile, 17, error).valid());
+        CHECK(!error.empty());
+        std::string inputError;
+        CHECK(!acesBakeInput(noFile, "", 17, inputError).valid());
+        CHECK(!inputError.empty());
+    }
+
+    for (int version : { 13 }) {
+        const OcioInfo info = ocioDescribe(acesConfigName(version));
+        if (!info.ok) std::printf("ACES %d: %s\n", version, info.error.c_str());
+        CHECK(info.ok);
+
+        const auto has = [&](const char* name) { return std::find(info.colorSpaces.begin(), info.colorSpaces.end(), name) != info.colorSpaces.end(); };
+        CHECK(has("ACEScct"));
+        CHECK(has("ACEScc"));
+        CHECK(has("ACES2065-1"));
+        CHECK(has("ACEScg"));
+        CHECK(!info.displays.empty());
+        CHECK(!info.defaultDisplay.empty() && !info.defaultView.empty());
+    }
+
+    // ACEScct of the 18% grey of ACES2065-1: 0.4135884 (the specification of
+    // the ACEScct, S-2016-001).
+    {
+        const float grey[3] = { 0.18f, 0.18f, 0.18f };
+        float out[3];
+        std::string error;
+        CHECK(ocioTransformRgb(acesConfigName(13), "ACES2065-1", "ACEScct", grey, out, error));
+        CHECK(std::abs(out[0] - 0.4135884f) < 1e-3f);
+
+        // And the way back, for several colors, within 1/1024.
+        const float samples[3][3] = { { 0.18f, 0.18f, 0.18f }, { 0.5f, 0.1f, 0.02f }, { 0.01f, 0.4f, 0.8f } };
+        for (const auto& sample : samples) {
+            float cct[3];
+            float back[3];
+            CHECK(ocioTransformRgb(acesConfigName(13), "ACES2065-1", "ACEScct", sample, cct, error));
+            CHECK(ocioTransformRgb(acesConfigName(13), "ACEScct", "ACES2065-1", cct, back, error));
+            for (int i = 0; i < 3; i++) CHECK(std::abs(back[i] - sample[i]) < 1.f / 1024.f);
+        }
+    }
+
+    // A baked transform follows the transform: a matrix in a 65 point LUT.
+    {
+        std::string error;
+        const Lut lut = ocioBakeColorSpace(acesConfigName(13), "Linear Rec.709 (sRGB)", "ACEScg", 65, error);
+        if (!lut.valid()) std::printf("bake: %s\n", error.c_str());
+        CHECK(lut.valid());
+        CHECK(lut.size3D == 65);
+        CHECK(lut.entries.size() == (size_t)65 * 65 * 65 * 3);
+
+        const float pixel[3] = { 0.3f, 0.6f, 0.1f };
+        float expected[3];
+        CHECK(ocioTransformRgb(acesConfigName(13), "Linear Rec.709 (sRGB)", "ACEScg", pixel, expected, error));
+        const std::array<float, 3> baked = lut.apply({ pixel[0], pixel[1], pixel[2] }, LutInterpolation::Tetrahedral);
+        for (int i = 0; i < 3; i++) CHECK(std::abs(baked[i] - expected[i]) < 2e-3f);
+
+        // A color space that does not exist: an error, no LUT.
+        std::string missingError;
+        CHECK(!ocioBakeColorSpace(acesConfigName(13), "Linear Rec.709 (sRGB)", "No such space", 17, missingError).valid());
+        CHECK(!missingError.empty());
+    }
+
+    // The ACES mode: IDT, working space and ODT (ACES 1.3).
+    for (int version : { 13 }) {
+        ColorManagement management;
+        management.managed = true;
+        management.aces = true;
+        management.acesVersion = version;
+
+        CHECK(acesWorkingSpace(management) == "ACEScct");
+        management.acesCc = true;
+        CHECK(acesWorkingSpace(management) == "ACEScc");
+        management.acesCc = false;
+
+        std::string error;
+        const Lut idt = acesBakeInput(management, "", 17, error);
+        if (!idt.valid()) std::printf("IDT %d: %s\n", version, error.c_str());
+        CHECK(idt.valid());
+
+        const Lut odt = acesBakeOutput(management, 17, error);
+        if (!odt.valid()) std::printf("ODT %d: %s\n", version, error.c_str());
+        CHECK(odt.valid());
+
+        // The output of the ODT stays in [0, 1] and keeps the order of the
+        // greys.
+        if (odt.valid()) {
+            const std::array<float, 3> dark = odt.apply({ 0.2f, 0.2f, 0.2f }, LutInterpolation::Tetrahedral);
+            const std::array<float, 3> bright = odt.apply({ 0.6f, 0.6f, 0.6f }, LutInterpolation::Tetrahedral);
+            CHECK(dark[0] < bright[0]);
+            CHECK(bright[0] <= 1.001f && dark[0] >= -0.001f);
+        }
+
+        // An IDT that does not exist: an error, no LUT.
+        std::string idtError;
+        CHECK(!acesBakeInput(management, "No such input", 17, idtError).valid());
+        CHECK(!idtError.empty());
+
+        // The Reference Gamut Compression, when the config has its look: it
+        // changes a saturated color.
+        const OcioInfo info = ocioDescribe(acesConfigName(version));
+        if (!acesGamutCompressionLook(info).empty()) {
+            ColorManagement compressed = management;
+            compressed.acesGamutCompression = true;
+            const Lut withRgc = acesBakeInput(compressed, "ACEScg", 17, error);
+            const Lut without = acesBakeInput(management, "ACEScg", 17, error);
+            CHECK(withRgc.valid() && without.valid());
+            if (withRgc.valid() && without.valid()) {
+                const std::array<float, 3> a = withRgc.apply({ 0.6f, 0.9f, 0.0f }, LutInterpolation::Tetrahedral);
+                const std::array<float, 3> b = without.apply({ 0.6f, 0.9f, 0.0f }, LutInterpolation::Tetrahedral);
+                CHECK(a != b);
+            }
+        }
+        else {
+            std::printf("ACES %d: the config has no gamut compression look\n", version);
+        }
+    }
+
+    // The IDT from what the media declares.
+    {
+        ColorManagement management;
+        management.managed = true;
+        management.aces = true;
+        CHECK(acesInputFromMedia(management, "bt2020", "smpte2084") == "Rec.2100-PQ - Display");
+        CHECK(acesInputFromMedia(management, "bt709", "iec61966-2-1") == "sRGB Encoded Rec.709 (sRGB)");
+        CHECK(acesInputFromMedia(management, "bt2020", "linear") == "Linear Rec.2020");
+        CHECK(acesInputFromMedia(management, "", "") == "Rec.1886 Rec.709 - Display");
+        CHECK(acesDefaultInput(management) == "Rec.1886 Rec.709 - Display");
+        management.acesInput = "ACEScg";
+        CHECK(acesInputFromMedia(management, "", "") == "ACEScg");
+    }
+
+    // The project keeps the ACES mode, the OCIO config, the IDT of a clip and
+    // the OCIO nodes.
+    {
+        Project project;
+        const Id media = project.importMedia("C:/media/log.mov");
+        const Id clipId = project.addClip(media, project.sequence().videoTracks[0].id, 0);
+        Clip* clip = project.findClip(clipId);
+        CHECK(clip != nullptr);
+
+        if (clip) {
+            clip->colorInput.mode = ColorInputMode::Manual;
+            clip->colorInput.acesSpace = "ACEScg";
+
+            ColorNode node = makeColorNode();
+            node.ocioFrom = "ACEScg";
+            node.ocioTo = "sRGB Encoded Rec.709 (sRGB)";
+            node.ocioInverse = true;
+            clip->colorNodes.push_back(node);
+        }
+
+        ColorManagement management;
+        management.managed = true;
+        management.aces = true;
+        management.acesVersion = 20;
+        management.acesCc = true;
+        management.acesInput = "Rec.1886 Rec.709 - Display";
+        management.acesDisplay = "sRGB - Display";
+        management.acesView = "ACES 2.0 - SDR 100 nits (Rec.709)";
+        management.acesGamutCompression = true;
+        management.ocioConfig = "C:/configs/studio.ocio";
+        project.setColorManagement(management);
+
+        CHECK(project.clipAcesInput(*project.findClip(clipId)) == "ACEScg");
+
+        Project loaded;
+        loaded.fromJson(Json::parse(project.toJson({}).dump()), {});
+
+        const ColorManagement restored = loaded.colorManagement();
+        CHECK(restored.managed && restored.aces);
+        CHECK(restored.acesVersion == 20 && restored.acesCc);
+        CHECK(restored.acesInput == "Rec.1886 Rec.709 - Display");
+        CHECK(restored.acesDisplay == "sRGB - Display" && restored.acesView == "ACES 2.0 - SDR 100 nits (Rec.709)");
+        CHECK(restored.acesGamutCompression);
+        CHECK(restored.ocioConfig == "C:/configs/studio.ocio");
+
+        const Clip* restoredClip = loaded.findClip(clipId);
+        CHECK(restoredClip != nullptr);
+        if (restoredClip) {
+            CHECK(restoredClip->colorInput.acesSpace == "ACEScg");
+            CHECK(restoredClip->colorNodes.size() == 1);
+            if (restoredClip->colorNodes.size() == 1) {
+                CHECK(restoredClip->colorNodes[0].ocioFrom == "ACEScg");
+                CHECK(restoredClip->colorNodes[0].ocioTo == "sRGB Encoded Rec.709 (sRGB)");
+                CHECK(restoredClip->colorNodes[0].ocioInverse);
+            }
+        }
+
+        // A project without any of it: not ACES.
+        Project plain;
+        Project plainLoaded;
+        plainLoaded.fromJson(Json::parse(plain.toJson({}).dump()), {});
+        CHECK(!plainLoaded.colorManagement().aces && !plainLoaded.colorManagement().managed);
+        CHECK(plainLoaded.colorManagement().ocioConfig.empty());
+    }
+}
+
+
 } // namespace
 
 
@@ -1725,6 +2370,9 @@ int main()
     testLutInterpolation();
     testLutIdentity();
     testColorNodes();
+    testColorManagement();
+    testColorSpacesAndHdr();
+    testOcioAndAces();
 
     try {
         testDecodeAndMix();

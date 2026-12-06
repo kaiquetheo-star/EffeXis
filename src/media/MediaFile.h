@@ -31,6 +31,11 @@ namespace media
         uint32_t sampleRate = 0;
         uint32_t channels = 0;
 
+        // The primaries and the transfer the video stream declares, as FFmpeg
+        // names them; empty when it declares none.
+        std::string colorPrimaries;
+        std::string colorTransfer;
+
         std::string videoCodec;
         std::string audioCodec;
 

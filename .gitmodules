@@ -10,3 +10,6 @@
 [submodule "3rdparty/cpp-httplib"]
 	path = 3rdparty/cpp-httplib
 	url = https://github.com/yhirose/cpp-httplib.git
+[submodule "3rdparty/OpenColorIO"]
+	path = 3rdparty/OpenColorIO
+	url = https://github.com/AcademySoftwareFoundation/OpenColorIO.git

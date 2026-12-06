@@ -251,6 +251,8 @@ void MediaManager::applyProbe(MediaItem& item, const ProbeResult& probe)
     item.sampleRate = probe.sampleRate;
     item.channels = probe.channels;
     item.audioStreams = probe.audioStreams;
+    item.colorPrimaries = probe.colorPrimaries;
+    item.colorTransfer = probe.colorTransfer;
 }
 
 

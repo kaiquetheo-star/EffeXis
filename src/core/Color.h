@@ -12,6 +12,153 @@ namespace core
 {
     using Id = uint64_t;
 
+    // OB-COLOR-009 (phase 1): the color spaces and the transfer functions of
+    // the project. The spaces are the public primaries (Rec.709, Rec.2020,
+    // P3-D65, sRGB and linear); the gammas are the public transfer functions
+    // (ITU-R BT.1886 for the gamma curves, IEC 61966-2-1 for sRGB).
+    //
+    // ColorSpace::Linear has the primaries of Rec.709 (scene linear, as the
+    // "linear sRGB" of most tools). Phase 2 adds the HDR transfer functions:
+    // PQ (SMPTE ST 2084, ITU-R BT.2100) and HLG (ITU-R BT.2100).
+    enum class ColorSpace : int { Linear, Srgb, Rec709, Rec2020, P3D65 };
+    enum class ColorGamma : int { Linear, Gamma22, Gamma24, Gamma26, Srgb, Pq, Hlg };
+
+    // The luminance of the diffuse white of the HDR (ITU-R BT.2408). In the
+    // working values of the chain, 1.0 is this white: the white of an SDR
+    // picture, and 203 nits in PQ and HLG.
+    constexpr float DiffuseWhiteNits = 203.f;
+
+    // The nominal peak of an HLG display (ITU-R BT.2100): the system gamma
+    // is 1.2 for it.
+    constexpr float HlgPeakNits = 1000.f;
+
+    // What is done to the colors outside the gamut of the output.
+    enum class GamutMapping : int { None, Clip, Compress };
+
+    // A color space with its transfer function: a destination of the chain
+    // (the timeline, the output or the display).
+    struct ColorSpaceGamma
+    {
+        ColorSpace space = ColorSpace::Rec709;
+        ColorGamma gamma = ColorGamma::Gamma24;
+    };
+
+    // The color management of the project (OB-COLOR-009): managed or not,
+    // and the space and gamma of the timeline, of the output and of the
+    // display.
+    struct ColorManagement
+    {
+        bool managed = false;
+
+        // The ACES mode (OB-COLOR-009): the project is managed through an
+        // ACES config of OpenColorIO. The working space is ACEScct (or
+        // ACEScc), each clip enters by its IDT and the picture leaves by the
+        // ODT of the project. The spaces and gammas below are not used then.
+        bool aces = false;
+        int acesVersion = 13;               // 13 (ACES 1.3) or 20 (ACES 2.0)
+        bool acesCc = false;                // ACEScc instead of ACEScct
+        std::string acesInput;              // IDT of the clips that follow the project ("" for the default)
+        std::string acesDisplay;            // ODT: display and view ("" for the defaults of the config)
+        std::string acesView;
+        bool acesGamutCompression = false;  // The Reference Gamut Compression, before the grade
+
+        // The OpenColorIO config of the OCIO nodes: a file, or a built-in one
+        // ("" for ocio://default). The ACES mode uses the config of its version.
+        std::string ocioConfig;
+
+        ColorSpaceGamma timeline;
+        ColorSpaceGamma output;
+        ColorSpaceGamma display;
+
+        // The tone mapping of the output (OB-COLOR-009d): the peak of the
+        // picture (nits) brought to the peak of the output. Off by default.
+        bool toneMapping = false;
+        float toneInputNits = 1000.f;
+        float toneOutputNits = DiffuseWhiteNits;
+
+        GamutMapping gamut = GamutMapping::None;
+
+        // A render with its own output (OB-COLOR-009f): the project keeps its
+        // output; the render uses this one.
+        bool renderOverride = false;
+        ColorSpaceGamma renderOutput;
+
+        // The output of the render, or the one of the project.
+        const ColorSpaceGamma& renderTarget() const { return renderOverride ? renderOutput : output; }
+    };
+
+    // How the entry of a clip is read (OB-COLOR-009c).
+    enum class ColorInputMode : int { Project, Media, Manual };
+
+    struct ClipColorInput
+    {
+        ColorInputMode mode = ColorInputMode::Project;
+        ColorSpaceGamma manual;
+
+        // The ACES mode: the IDT (an OCIO color space) of a manual entry.
+        std::string acesSpace;
+    };
+
+    // The entry of a clip in the chain: the timeline space of the project, the
+    // primaries and the transfer the media declares (a part it does not
+    // declare, or this program does not know, follows the project), or the
+    // choice of the user.
+    ColorSpaceGamma resolveClipInput(const ColorManagement& management, const ClipColorInput& input, const std::string& primaries, const std::string& transfer);
+
+    // One step of the chain, from a space and gamma to another, with the
+    // tone and gamut mapping of the output.
+    struct ColorTransformSpec
+    {
+        ColorSpaceGamma from;
+        ColorSpaceGamma to;
+        bool toneMapping = false;
+        float toneInputNits = 1000.f;
+        float toneOutputNits = DiffuseWhiteNits;
+        GamutMapping gamut = GamutMapping::None;
+    };
+
+    // The step of the output: from the timeline to a target, with the tone
+    // and gamut mapping of the project.
+    ColorTransformSpec outputTransform(const ColorManagement& management, const ColorSpaceGamma& target);
+
+    // Luminance weights of the primaries of a space (they add to 1).
+    void colorLuma(ColorSpace space, float out[3]);
+
+    // A value of a transfer function to the working linear (1.0 is the diffuse
+    // white), and back. HLG is the display light of the BT.2100 system.
+    void transferDecode(ColorGamma gamma, ColorSpace space, const float in[3], float out[3]);
+    void transferEncode(ColorGamma gamma, ColorSpace space, const float in[3], float out[3]);
+
+    // The ITU-R BT.2390 tone mapping of a luminance in nits.
+    float toneMapNits(float nits, float inputNits, float outputNits);
+
+    // One pixel through a step of the chain; false for an unknown space.
+    bool colorTransformPixel(const ColorTransformSpec& spec, const float in[3], float out[3]);
+
+    // The names of the modes, for the project files.
+    std::string colorInputModeName(ColorInputMode mode);
+    ColorInputMode colorInputModeFromName(const std::string& name);
+    std::string gamutMappingName(GamutMapping mode);
+    GamutMapping gamutMappingFromName(const std::string& name);
+
+    // The names of the spaces and of the gammas, for the project files and
+    // the interface.
+    std::string colorSpaceName(ColorSpace space);
+    std::string colorGammaName(ColorGamma gamma);
+    ColorSpace colorSpaceFromName(const std::string& name);
+    ColorGamma colorGammaFromName(const std::string& name);
+    float colorGammaValue(ColorGamma gamma);
+
+    // The transform from a space and gamma to another, for a picture in
+    // linear: false when a space is unknown. With the management of the
+    // project, it is the identity for the not managed mode (OB-COLOR-009).
+    bool colorTransform(const ColorManagement& management, ColorSpace from, ColorGamma fromGamma, ColorSpace to, ColorGamma toGamma, const float in[3], float out[3]);
+
+    // The matrix from the source color space to the destination one, linear
+    // to linear: the identity when they are the same space (or one of them is
+    // linear).
+    bool colorTransformMatrix(ColorSpace from, ColorSpace to, float out[9]);
+
     // One grade replaced by another (OB-COLOR-006): the nodes of the source
     // take the place of the ones of the destination.
     void applyGrade(std::vector<ColorNode>& destination, const std::vector<ColorNode>& source);

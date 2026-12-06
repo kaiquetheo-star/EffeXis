@@ -37,6 +37,7 @@ set(SHADERS
     shader/effect_blur.frag
     shader/effect_chromakey.frag
     shader/effect_color.frag
+    shader/effect_color_space.frag
     shader/effect_crt.frag
     shader/effect_film_look.frag
     shader/effect_glitch.frag
@@ -69,6 +70,7 @@ add_library(QuickEditCore STATIC
     core/Json.cpp
     core/Layers.cpp
     core/Lut.cpp
+    core/Ocio.cpp
     core/Paths.cpp
     core/Project.cpp
     core/Shaders.cpp
@@ -81,6 +83,12 @@ add_library(QuickEditCore STATIC
 )
 
 target_include_directories(QuickEditCore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+# OpenColorIO (OB-COLOR-009e), when it was cloned (see 3rdparty/CMakeLists.txt).
+if (QUICKEDIT_OCIO)
+    target_link_libraries(QuickEditCore PUBLIC OpenColorIO)
+    target_compile_definitions(QuickEditCore PUBLIC QUICKEDIT_OCIO)
+endif()
 
 # Media analysis and decoding (FFmpeg) and audio mixing, without UI.
 

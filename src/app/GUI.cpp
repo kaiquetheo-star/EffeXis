@@ -438,6 +438,12 @@ void GUI::cmdCompose(VkCommandBuffer commandBuffer)
     _compositor->beginFrame();
     _compositor->setLutInterpolation(_project.lutInterpolation());
 
+    // The color chain of the project (OB-COLOR-009): the viewer ends in the
+    // display space.
+    _compositor->setColorManagement(_project.colorManagement());
+    _compositor->setClipInput([this](const Clip& clip) { return _project.clipColorInput(clip); });
+    _compositor->setClipAcesInput([this](const Clip& clip) { return _project.clipAcesInput(clip); });
+
     // A still of the gallery being kept: the frame with the grade, then the
     // same frame without it.
     _compositor->setGradeEnabled(!(_stillCapture.requested && _stillCapture.stage == 1));
@@ -6543,6 +6549,88 @@ void GUI::effectsTab()
 }
 
 
+// A color space and a transfer function, in two combos of the full width: true
+// when the user changed one (OB-COLOR-009).
+static bool colorSpaceGammaCombos(const char* id, ColorSpaceGamma& value)
+{
+    static const char* const spaceLabels[5] = { "Linear", "sRGB", "Rec.709", "Rec.2020", "P3-D65" };
+    static const ColorSpace spaceValues[5] = { ColorSpace::Linear, ColorSpace::Srgb, ColorSpace::Rec709, ColorSpace::Rec2020, ColorSpace::P3D65 };
+    static const char* const gammaLabels[7] = { "Linear", "Gamma 2.2", "Gamma 2.4", "Gamma 2.6", "sRGB", "PQ (ST 2084)", "HLG" };
+    static const ColorGamma gammaValues[7] = { ColorGamma::Linear, ColorGamma::Gamma22, ColorGamma::Gamma24, ColorGamma::Gamma26, ColorGamma::Srgb, ColorGamma::Pq, ColorGamma::Hlg };
+
+    bool changed = false;
+    int spaceIndex = 0;
+    int gammaIndex = 0;
+
+    for (int i = 0; i < 5; i++) {
+        if (spaceValues[i] == value.space) spaceIndex = i;
+    }
+
+    for (int i = 0; i < 7; i++) {
+        if (gammaValues[i] == value.gamma) gammaIndex = i;
+    }
+
+    ImGui::PushID(id);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+
+    if (ImGui::BeginCombo("##space", spaceLabels[spaceIndex])) {
+        for (int i = 0; i < 5; i++) {
+            if (ImGui::Selectable(spaceLabels[i], i == spaceIndex)) {
+                value.space = spaceValues[i];
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    ImGui::SetNextItemWidth(-FLT_MIN);
+
+    if (ImGui::BeginCombo("##gamma", gammaLabels[gammaIndex])) {
+        for (int i = 0; i < 7; i++) {
+            if (ImGui::Selectable(gammaLabels[i], i == gammaIndex)) {
+                value.gamma = gammaValues[i];
+                changed = true;
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    ImGui::PopID();
+    return changed;
+}
+
+
+// A color space of an OpenColorIO config, in a combo of the full width: true
+// when the user changed it. emptyLabel, when given, is the entry for none.
+static bool ocioSpaceCombo(const char* id, const OcioInfo& info, std::string& value, const char* emptyLabel = nullptr)
+{
+    bool changed = false;
+    const char* shown = value.empty() ? (emptyLabel ? emptyLabel : "") : value.c_str();
+
+    ImGui::PushID(id);
+    ImGui::SetNextItemWidth(-FLT_MIN);
+
+    if (ImGui::BeginCombo("##ocioSpace", shown)) {
+        if (emptyLabel && ImGui::Selectable(emptyLabel, value.empty())) {
+            value.clear();
+            changed = true;
+        }
+
+        for (const std::string& space : info.colorSpaces) {
+            if (ImGui::Selectable(space.c_str(), space == value)) {
+                value = space;
+                changed = true;
+            }
+        }
+
+        ImGui::EndCombo();
+    }
+
+    ImGui::PopID();
+    return changed;
+}
+
+
 void GUI::colorPanel()
 {
     if (!ImGui::Begin(tr("Color###Color"))) {
@@ -6575,6 +6663,281 @@ void GUI::colorPanel()
         }
 
         ImGui::EndCombo();
+    }
+
+    // The color management of the project (OB-COLOR-009, phase 1): managed or
+    // not, and the space and gamma of the timeline, of the output and of the
+    // display.
+    ImGui::Separator();
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled("%s", tr("Color management"));
+    ImGui::SetNextItemWidth(-FLT_MIN);
+
+    const bool managed = _project.colorManagement().managed;
+    const bool acesMode = managed && _project.colorManagement().aces;
+    const int science = acesMode ? 2 : (managed ? 1 : 0);
+
+    {
+        const char* scienceLabels[3] = { tr("Not managed"), tr("Managed"), tr("ACES") };
+
+        if (ImGui::BeginCombo("##colorManagement", scienceLabels[science])) {
+            for (int i = 0; i < 3; i++) {
+                if (ImGui::Selectable(scienceLabels[i], i == science)) {
+                    ColorManagement management = _project.colorManagement();
+                    management.managed = i >= 1;
+                    management.aces = i == 2;
+                    _project.setColorManagement(management);
+                    commit("Change color management");
+                }
+            }
+
+            ImGui::EndCombo();
+        }
+    }
+
+    // The ACES mode (OpenColorIO): the version, the working space, the IDT of
+    // the clips that follow the project, and the output transform.
+    if (acesMode) {
+        const ColorManagement management = _project.colorManagement();
+
+        const auto changeManagement = [&](const ColorManagement& updated) {
+            _project.setColorManagement(updated);
+            commit("Change color management");
+        };
+
+        const char* versions[2] = { tr("ACES 1.3 (built in)"), tr("ACES 2.0 (config file)") };
+
+        ImGui::SetNextItemWidth(-FLT_MIN);
+
+        if (ImGui::BeginCombo("##acesVersion", versions[management.acesVersion == 20 ? 1 : 0])) {
+            for (int i = 0; i < 2; i++) {
+                if (ImGui::Selectable(versions[i], (i == 1) == (management.acesVersion == 20))) {
+                    ColorManagement updated = management;
+                    updated.acesVersion = (i == 1) ? 20 : 13;
+                    changeManagement(updated);
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        // The config file of ACES 2.0 (the ACES 1.3 one is built in).
+        if (management.acesVersion == 20) {
+            char path[512];
+            std::snprintf(path, sizeof(path), "%s", management.ocioConfig.c_str());
+            ImGui::SetNextItemWidth(-FLT_MIN);
+
+            if (ImGui::InputTextWithHint("##acesConfig", tr("Path of the OpenColorIO config (.ocio)"), path, sizeof(path))) {
+                ColorManagement updated = management;
+                updated.ocioConfig = path;
+                _project.setColorManagement(updated);
+            }
+
+            if (ImGui::IsItemDeactivatedAfterEdit()) {
+                commit("Change color management");
+            }
+        }
+
+        const OcioInfo info = ocioDescribe(ocioConfigOf(management));
+
+        if (!info.ok) {
+            ImGui::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.f), ICON_MD_WARNING " %s", tr("The OpenColorIO config cannot be used."));
+            ImGui::SetItemTooltip("%s", info.error.c_str());
+        }
+        else {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", tr("Working space"));
+            ImGui::SetNextItemWidth(-FLT_MIN);
+
+            if (ImGui::BeginCombo("##acesWorking", management.acesCc ? "ACEScc" : "ACEScct")) {
+                for (int i = 0; i < 2; i++) {
+                    if (ImGui::Selectable(i == 1 ? "ACEScc" : "ACEScct", (i == 1) == management.acesCc)) {
+                        ColorManagement updated = management;
+                        updated.acesCc = (i == 1);
+                        changeManagement(updated);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", tr("Input transform (IDT) of the project"));
+            {
+                ColorManagement updated = management;
+                if (ocioSpaceCombo("acesInput", info, updated.acesInput, tr("Default of the config"))) changeManagement(updated);
+            }
+
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", tr("Output transform (ODT)"));
+
+            const std::string display = management.acesDisplay.empty() ? info.defaultDisplay : management.acesDisplay;
+            const std::string view = management.acesView.empty() ? info.defaultView : management.acesView;
+
+            ImGui::SetNextItemWidth(-FLT_MIN);
+
+            if (ImGui::BeginCombo("##acesDisplay", display.c_str())) {
+                for (const std::string& name : info.displays) {
+                    if (ImGui::Selectable(name.c_str(), name == display)) {
+                        ColorManagement updated = management;
+                        updated.acesDisplay = name;
+                        updated.acesView.clear();
+                        changeManagement(updated);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+
+            ImGui::SetNextItemWidth(-FLT_MIN);
+
+            if (ImGui::BeginCombo("##acesView", view.c_str())) {
+                for (size_t d = 0; d < info.displays.size(); d++) {
+                    if (info.displays[d] != display) continue;
+
+                    for (const std::string& name : info.views[d]) {
+                        if (ImGui::Selectable(name.c_str(), name == view)) {
+                            ColorManagement updated = management;
+                            updated.acesDisplay = display;
+                            updated.acesView = name;
+                            changeManagement(updated);
+                        }
+                    }
+                }
+                ImGui::EndCombo();
+            }
+
+            // The Reference Gamut Compression, when the config has it.
+            const bool hasCompression = !acesGamutCompressionLook(info).empty();
+            ImGui::BeginDisabled(!hasCompression);
+            bool compression = management.acesGamutCompression && hasCompression;
+
+            if (ImGui::Checkbox(tr("Reference Gamut Compression"), &compression)) {
+                ColorManagement updated = management;
+                updated.acesGamutCompression = compression;
+                changeManagement(updated);
+            }
+
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("%s", hasCompression ? tr("Compresses the colors outside the gamut before the grade.") : tr("This config has no gamut compression."));
+
+            if (const std::string error = _compositor->acesError(); !error.empty()) {
+                ImGui::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.f), ICON_MD_WARNING " %s", tr("The ACES transform cannot be used."));
+                ImGui::SetItemTooltip("%s", error.c_str());
+            }
+        }
+    }
+    else if (managed) {
+        // The config of the OCIO nodes: a file, or the default of the library.
+        const ColorManagement management = _project.colorManagement();
+        char path[512];
+        std::snprintf(path, sizeof(path), "%s", management.ocioConfig.c_str());
+        ImGui::SetNextItemWidth(-FLT_MIN);
+
+        if (ImGui::InputTextWithHint("##ocioConfig", tr("OpenColorIO config (.ocio), empty for the default"), path, sizeof(path))) {
+            ColorManagement updated = management;
+            updated.ocioConfig = path;
+            _project.setColorManagement(updated);
+        }
+
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            commit("Change color management");
+        }
+    }
+
+    if (managed && !acesMode) {
+        const ColorManagement management = _project.colorManagement();
+
+        const auto spaceGammaEditor = [&](const char* id, ColorSpaceGamma& value) { return colorSpaceGammaCombos(id, value); };
+
+        const auto changeManagement = [&](const ColorManagement& updated) {
+            _project.setColorManagement(updated);
+            commit("Change color management");
+        };
+
+        // The timeline: the working space of the nodes.
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", tr("Timeline"));
+        {
+            ColorManagement updated = management;
+            if (spaceGammaEditor("timeline", updated.timeline)) changeManagement(updated);
+        }
+
+        // The output: the end of the chain for the render.
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", tr("Output"));
+        {
+            ColorManagement updated = management;
+            if (spaceGammaEditor("output", updated.output)) changeManagement(updated);
+        }
+
+        // The display: the end of the chain for the viewer.
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("%s", tr("Display"));
+        {
+            ColorManagement updated = management;
+            if (spaceGammaEditor("display", updated.display)) changeManagement(updated);
+        }
+
+        // The output of the render alone (OB-COLOR-009f): the project keeps its
+        // own output.
+        {
+            ColorManagement updated = management;
+
+            if (ImGui::Checkbox(tr("Render with its own output"), &updated.renderOverride)) {
+                changeManagement(updated);
+            }
+
+            ImGui::SetItemTooltip("%s", tr("The export uses this space and gamma instead of the output of the project, which stays as it is."));
+
+            if (management.renderOverride && spaceGammaEditor("render", updated.renderOutput)) {
+                changeManagement(updated);
+            }
+        }
+
+        // The tone mapping of the output (ITU-R BT.2390), with the peaks in
+        // nits; 203 nits is the diffuse white of the HDR (BT.2408).
+        {
+            ColorManagement updated = management;
+
+            if (ImGui::Checkbox(tr("Tone mapping"), &updated.toneMapping)) {
+                changeManagement(updated);
+            }
+
+            ImGui::SetItemTooltip("%s", tr("Brings the peak of the picture to the peak of the output. The diffuse white is 203 nits (ITU-R BT.2408)."));
+
+            if (management.toneMapping) {
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::DragFloat("##toneInput", &updated.toneInputNits, 10.f, 100.f, 10000.f, tr("Peak of the picture: %.0f nits"))) {
+                    _project.setColorManagement(updated);
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) commit("Change color management");
+
+                ImGui::SetNextItemWidth(-FLT_MIN);
+                if (ImGui::DragFloat("##toneOutput", &updated.toneOutputNits, 5.f, 50.f, 10000.f, tr("Peak of the output: %.0f nits"))) {
+                    _project.setColorManagement(updated);
+                }
+                if (ImGui::IsItemDeactivatedAfterEdit()) commit("Change color management");
+            }
+        }
+
+        // The colors outside the gamut of the output.
+        {
+            ImGui::AlignTextToFramePadding();
+            ImGui::TextDisabled("%s", tr("Gamut mapping"));
+            ImGui::SetNextItemWidth(-FLT_MIN);
+
+            const char* gamutLabels[3] = { tr("None"), tr("Clip"), tr("Saturation compression") };
+
+            if (ImGui::BeginCombo("##gamutMapping", gamutLabels[(int)management.gamut])) {
+                for (int i = 0; i < 3; i++) {
+                    if (ImGui::Selectable(gamutLabels[i], i == (int)management.gamut)) {
+                        ColorManagement updated = management;
+                        updated.gamut = (GamutMapping)i;
+                        changeManagement(updated);
+                    }
+                }
+                ImGui::EndCombo();
+            }
+        }
     }
 
     ImGui::Separator();
@@ -6656,6 +7019,54 @@ void GUI::colorPanel()
     int removed = -1;
     int picked = -2;    // -2: none, -1: a new node, else the node
 
+    // The entry of the clip in the color chain (OB-COLOR-009c): the project,
+    // what its media declares, or a choice.
+    if (_project.colorManagement().managed) {
+        ImGui::SeparatorText(tr("Input"));
+
+        const char* inputModes[3] = { tr("Follow the project"), tr("Follow the media"), tr("Manual") };
+        const int inputMode = (int)clip->colorInput.mode;
+
+        ImGui::SetNextItemWidth(-FLT_MIN);
+
+        if (ImGui::BeginCombo("##clipInputMode", inputModes[inputMode])) {
+            for (int i = 0; i < 3; i++) {
+                if (ImGui::Selectable(inputModes[i], i == inputMode)) {
+                    clip->colorInput.mode = (ColorInputMode)i;
+                    commit("Change clip color input");
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        if (clip->colorInput.mode == ColorInputMode::Manual && _project.colorManagement().aces) {
+            // The ACES mode: the IDT, a color space of the config.
+            const OcioInfo info = ocioDescribe(ocioConfigOf(_project.colorManagement()));
+
+            if (ocioSpaceCombo("clipIdt", info, clip->colorInput.acesSpace, tr("Default of the project"))) {
+                commit("Change clip color input");
+            }
+        }
+        else if (clip->colorInput.mode == ColorInputMode::Manual) {
+            if (colorSpaceGammaCombos("clipInput", clip->colorInput.manual)) {
+                commit("Change clip color input");
+            }
+        }
+        else if (_project.colorManagement().aces) {
+            ImGui::TextDisabled("%s", _project.clipAcesInput(*clip).empty() ? acesDefaultInput(_project.colorManagement()).c_str() : _project.clipAcesInput(*clip).c_str());
+        }
+        else {
+            const ColorSpaceGamma entry = _project.clipColorInput(*clip);
+            ImGui::TextDisabled("%s / %s", colorSpaceName(entry.space).c_str(), colorGammaName(entry.gamma).c_str());
+
+            const MediaItem* clipMedia = _project.findMedia(clip->mediaId);
+
+            if (clip->colorInput.mode == ColorInputMode::Media && clipMedia && clipMedia->colorPrimaries.empty() && clipMedia->colorTransfer.empty()) {
+                ImGui::TextDisabled("%s", tr("The media declares no color: the project is used."));
+            }
+        }
+    }
+
     ImGui::SeparatorText(tr(ICON_MD_ACCOUNT_TREE " Nodes"));
 
     // The current node: where the library puts a LUT.
@@ -6715,6 +7126,42 @@ void GUI::colorPanel()
                 ImGui::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.f), ICON_MD_WARNING " %s", tr("The LUT cannot be read, the node is off."));
                 ImGui::SetItemTooltip("%s", error.c_str());
             }
+        }
+
+        // The OpenColorIO color space transform of the node (OB-COLOR-009e).
+        if (ImGui::TreeNode("##ocioNode", "%s", tr("OCIO color space"))) {
+            const OcioInfo info = ocioDescribe(ocioConfigOf(_project.colorManagement()));
+
+            if (!info.ok) {
+                ImGui::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.f), ICON_MD_WARNING " %s", tr("The OpenColorIO config cannot be used."));
+                ImGui::SetItemTooltip("%s", info.error.c_str());
+            }
+            else {
+                ImGui::TextDisabled("%s", tr("From"));
+                if (ocioSpaceCombo("ocioFrom", info, node.ocioFrom)) edit = "Change node OCIO transform";
+                ImGui::TextDisabled("%s", tr("To"));
+                if (ocioSpaceCombo("ocioTo", info, node.ocioTo)) edit = "Change node OCIO transform";
+
+                if (ImGui::Checkbox(tr("Inverse direction"), &node.ocioInverse)) edit = "Change node OCIO transform";
+
+                if (!node.ocioFrom.empty() || !node.ocioTo.empty()) {
+                    ImGui::SameLine();
+
+                    if (ImGui::SmallButton(tr("Clear"))) {
+                        node.ocioFrom.clear();
+                        node.ocioTo.clear();
+                        node.ocioInverse = false;
+                        edit = "Change node OCIO transform";
+                    }
+                }
+
+                if (const std::string error = _compositor->ocioNodeError(node); !error.empty()) {
+                    ImGui::TextColored(ImVec4(0.9f, 0.35f, 0.3f, 1.f), ICON_MD_WARNING " %s", tr("The transform cannot be used, it is off."));
+                    ImGui::SetItemTooltip("%s", error.c_str());
+                }
+            }
+
+            ImGui::TreePop();
         }
 
         // The adjustment of the node: the parameters of the "color" effect.

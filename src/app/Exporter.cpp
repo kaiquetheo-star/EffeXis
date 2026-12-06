@@ -363,6 +363,28 @@ void Exporter::exportVideo()
         context->color_primaries = AVCOL_PRI_BT709;
         context->color_trc = AVCOL_TRC_BT709;
 
+        // A managed project tags the primaries and the transfer of the render
+        // (OB-COLOR-009f). The matrix stays the one of the converter (BT.709).
+        if (_project.colorManagement().managed) {
+            const core::ColorSpaceGamma target = _project.colorManagement().renderTarget();
+
+            switch (target.space) {
+            case core::ColorSpace::Rec2020: context->color_primaries = AVCOL_PRI_BT2020; break;
+            case core::ColorSpace::P3D65: context->color_primaries = AVCOL_PRI_SMPTE432; break;
+            default: context->color_primaries = AVCOL_PRI_BT709; break;
+            }
+
+            switch (target.gamma) {
+            case core::ColorGamma::Linear: context->color_trc = AVCOL_TRC_LINEAR; break;
+            case core::ColorGamma::Gamma22: context->color_trc = AVCOL_TRC_GAMMA22; break;
+            case core::ColorGamma::Srgb: context->color_trc = AVCOL_TRC_IEC61966_2_1; break;
+            case core::ColorGamma::Pq: context->color_trc = AVCOL_TRC_SMPTE2084; break;
+            case core::ColorGamma::Hlg: context->color_trc = AVCOL_TRC_ARIB_STD_B67; break;
+            case core::ColorGamma::Gamma26: context->color_trc = AVCOL_TRC_UNSPECIFIED; break;
+            default: context->color_trc = AVCOL_TRC_BT709; break;
+            }
+        }
+
         if (globalHeader) {
             context->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
         }
@@ -470,6 +492,12 @@ void Exporter::exportVideo()
     FontLibrary fonts(_context.defaultFont, false);
     Compositor compositor(device, *_context.pipelineCache, fonts, false);
     compositor.setLutInterpolation(_project.lutInterpolation());
+
+    // The color chain of the project (OB-COLOR-009): the render ends in its
+    // own output when it has one (009f), else in the output of the project.
+    compositor.setColorManagement(_project.colorManagement());
+    compositor.setClipInput([this](const Clip& clip) { return _project.clipColorInput(clip); });
+    compositor.setClipAcesInput([this](const Clip& clip) { return _project.clipAcesInput(clip); });
     Nv12Converter converter(device, *_context.pipelineCache);
 
     // Decoders by layer key (track, slot and nesting, see LayerRequest):

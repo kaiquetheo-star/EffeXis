@@ -2,10 +2,13 @@
 #include <render/ShaderCompiler.h>
 #include <render/TextLayout.h>
 
+#include <core/Ocio.h>
+
 #include <shader/effect.vert.h>
 #include <shader/effect_blur.frag.h>
 #include <shader/effect_chromakey.frag.h>
 #include <shader/effect_color.frag.h>
+#include <shader/effect_color_space.frag.h>
 #include <shader/effect_crt.frag.h>
 #include <shader/effect_film_look.frag.h>
 #include <shader/effect_glitch.frag.h>
@@ -104,6 +107,24 @@ struct LutParameters
 };
 
 static_assert(sizeof(LutParameters) <= 128);
+
+// Push constants of the color space transform pass (shader/effect_color_space.frag).
+struct ColorTransformParameters
+{
+    float m00, m01, m02;   // Row 0 of the matrix, linear to linear
+    float m10, m11, m12;   // Row 1
+    float m20, m21, m22;   // Row 2
+    float sourceCurve;     // The transfer function (core::ColorGamma as a number)
+    float destCurve;
+    float sourceLuma[3];   // Luminance weights of the primaries
+    float destLuma[3];
+    float toneMapping;
+    float toneInputNits;
+    float toneOutputNits;
+    float gamutMode;
+};
+
+static_assert(sizeof(ColorTransformParameters) <= 128);
 
 
 // Placement of a layer: layer pixels (centered, y down) to sequence pixels.
@@ -256,6 +277,9 @@ Compositor::~Compositor()
     vkDestroyPipelineLayout(device, _lutPipelineLayout, nullptr);
     vkDestroyDescriptorSetLayout(device, _lutSetLayout, nullptr);
     vkDestroyPipelineLayout(device, _effectPipelineLayout, nullptr);
+    vkDestroyPipeline(device, _transformPipeline, nullptr);
+    vkDestroyPipelineLayout(device, _transformPipelineLayout, nullptr);
+    vkDestroyDescriptorSetLayout(device, _transformSetLayout, nullptr);
 
     for (const auto& [code, pipeline] : _userPipelines) {
         if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
@@ -396,6 +420,30 @@ void Compositor::createPipelines(const GPU::PipelineCache& pipelineCache)
         VK_THROW_IF_FAILED(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &_lutPipelineLayout));
 
         _lutPipeline = createPipeline(pipelineCache, _lutPipelineLayout, effect_vert, effect_vert_size, effect_lut_frag, effect_lut_frag_size, false);
+    }
+
+    // The color space and gamma transform of the chain (OB-COLOR-009, phase
+    // 1): the picture in, the picture out (no blending).
+    {
+        const VkDescriptorSetLayoutBinding bindings[] = {
+            { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
+        };
+
+        VkDescriptorSetLayoutCreateInfo layoutInfo = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+        layoutInfo.bindingCount = C_ARRAY_SIZE(bindings);
+        layoutInfo.pBindings = bindings;
+        VK_THROW_IF_FAILED(vkCreateDescriptorSetLayout(device, &layoutInfo, nullptr, &_transformSetLayout));
+
+        const VkPushConstantRange pushConstants = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(ColorTransformParameters) };
+
+        VkPipelineLayoutCreateInfo pipelineLayoutInfo = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        pipelineLayoutInfo.setLayoutCount = 1;
+        pipelineLayoutInfo.pSetLayouts = &_transformSetLayout;
+        pipelineLayoutInfo.pushConstantRangeCount = 1;
+        pipelineLayoutInfo.pPushConstantRanges = &pushConstants;
+        VK_THROW_IF_FAILED(vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr, &_transformPipelineLayout));
+
+        _transformPipeline = createPipeline(pipelineCache, _transformPipelineLayout, effect_vert, effect_vert_size, effect_color_space_frag, effect_color_space_frag_size, false);
     }
 
     // Shaders of the user: generators (parameters only), transitions (the
@@ -707,6 +755,22 @@ const GPU::Image* Compositor::cmdApplyNode(VkCommandBuffer commandBuffer, const 
         source = cmdApplyLut(commandBuffer, *lut, source, width, height);
     }
 
+    // The OpenColorIO color space transform of the node (OB-COLOR-009e),
+    // baked in a LUT; a config or a space that fails leaves it off.
+    if (!node.ocioFrom.empty() && !node.ocioTo.empty()) {
+        const std::string from = node.ocioInverse ? node.ocioTo : node.ocioFrom;
+        const std::string to = node.ocioInverse ? node.ocioFrom : node.ocioTo;
+        const std::string config = ocioConfigOf(_colorManagement);
+
+        const LutData& data = bakedLutData("ocio|" + config + "|" + from + "|" + to, [&](std::string& error) {
+            return ocioBakeColorSpace(config, from, to, 65, error);
+        });
+
+        if (data.error.empty()) {
+            source = cmdApplyLut(commandBuffer, data, source, width, height);
+        }
+    }
+
     return source;
 }
 
@@ -743,12 +807,21 @@ const GPU::Image* Compositor::cmdApplyEffects(VkCommandBuffer commandBuffer, con
         }
     }
 
-    if (effects.empty() && !graded) {
-        return source;
-    }
-
     const uint32_t width = source->width();
     const uint32_t height = source->height();
+
+    // The entry of the clip, to the space of the timeline (OB-COLOR-009c):
+    // before the nodes, which work in the timeline.
+    if (_colorManagement.managed && _colorManagement.aces) {
+        // The ACES mode: the IDT of the clip, to the working space.
+        source = cmdApplyAcesInput(commandBuffer, source, width, height, _clipAcesInput ? _clipAcesInput(*layer.clip) : std::string());
+    }
+    else if (_colorManagement.managed && _clipInput) {
+        core::ColorTransformSpec entry;
+        entry.from = _clipInput(*layer.clip);
+        entry.to = _colorManagement.timeline;
+        source = cmdApplyColorTransform(commandBuffer, source, width, height, entry);
+    }
 
     if (_gradeEnabled) {
         for (const ColorNode& node : layer.clip->colorNodes) {
@@ -756,6 +829,18 @@ const GPU::Image* Compositor::cmdApplyEffects(VkCommandBuffer commandBuffer, con
                 source = cmdApplyNode(commandBuffer, node, source, width, height, layer.localTime);
             }
         }
+    }
+
+    // The output of the chain (OB-COLOR-009): from the timeline to the
+    // target (the display of the viewer, the output of a render), with the
+    // tone and gamut mapping. The not managed mode keeps the picture as it is.
+    if (_colorManagement.managed && _colorManagement.aces) {
+        // The ACES mode: from the working space (ACEScct / ACEScc) to the
+        // display by the output transform of the project, baked in a LUT.
+        source = cmdApplyAcesOutput(commandBuffer, source, width, height);
+    }
+    else if (_colorManagement.managed) {
+        source = cmdApplyColorTransform(commandBuffer, source, width, height, core::outputTransform(_colorManagement, colorTarget()));
     }
 
     if (effects.empty()) {
@@ -1717,13 +1802,40 @@ const Compositor::LutData& Compositor::lutData(const std::string& path)
         return data;
     }
 
+    uploadLut(data);
+    return data;
+}
+
+
+void Compositor::uploadLut(LutData& data)
+{
     // The entries for the shader, which reads them as floats.
     const VkDeviceSize size = (VkDeviceSize)data.lut.entries.size() * sizeof(float);
     data.buffer = std::make_unique<GPU::Buffer>("LUT entries", _device, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
     data.buffer->bind();
     std::memcpy(data.buffer->mappedMemory(), data.lut.entries.data(), (size_t)size);
+}
 
+
+const Compositor::LutData& Compositor::bakedLutData(const std::string& key, const std::function<Lut(std::string&)>& bake)
+{
+    LutData& data = _luts["baked:" + key];
+
+    if (data.loaded) {
+        return data;
+    }
+
+    data.loaded = true;
+    data.lut = bake(data.error);
+
+    if (!data.lut.valid() || !data.error.empty()) {
+        data.error = data.error.empty() ? std::string("empty transform") : data.error;
+        data.lut = Lut();
+        return data;
+    }
+
+    uploadLut(data);
     return data;
 }
 
@@ -1735,6 +1847,122 @@ std::string Compositor::lutError(const std::string& path)
     }
 
     return lutData(path).error;
+}
+
+
+const GPU::Image* Compositor::cmdApplyAcesInput(VkCommandBuffer commandBuffer, const GPU::Image* source, uint32_t width, uint32_t height, const std::string& input)
+{
+    const core::ColorManagement management = _colorManagement;
+    const std::string key = "aces-in|" + ocioConfigOf(management) + "|" + acesWorkingSpace(management) + "|" + input + "|" + (management.acesInput) + "|" + (management.acesGamutCompression ? "rgc" : "-");
+
+    const LutData& data = bakedLutData(key, [&](std::string& error) {
+        return acesBakeInput(management, input, 65, error);
+    });
+
+    return data.error.empty() ? cmdApplyLut(commandBuffer, data, source, width, height) : source;
+}
+
+
+const GPU::Image* Compositor::cmdApplyAcesOutput(VkCommandBuffer commandBuffer, const GPU::Image* source, uint32_t width, uint32_t height)
+{
+    const core::ColorManagement management = _colorManagement;
+    const std::string key = "aces-out|" + ocioConfigOf(management) + "|" + acesWorkingSpace(management) + "|" + management.acesDisplay + "|" + management.acesView;
+
+    const LutData& data = bakedLutData(key, [&](std::string& error) {
+        return acesBakeOutput(management, 65, error);
+    });
+
+    return data.error.empty() ? cmdApplyLut(commandBuffer, data, source, width, height) : source;
+}
+
+
+std::string Compositor::acesError()
+{
+    if (!_colorManagement.managed || !_colorManagement.aces) {
+        return {};
+    }
+
+    const core::ColorManagement management = _colorManagement;
+    const std::string key = "aces-out|" + ocioConfigOf(management) + "|" + acesWorkingSpace(management) + "|" + management.acesDisplay + "|" + management.acesView;
+
+    return bakedLutData(key, [&](std::string& error) {
+        return acesBakeOutput(management, 65, error);
+    }).error;
+}
+
+
+std::string Compositor::ocioNodeError(const core::ColorNode& node)
+{
+    if (node.ocioFrom.empty() || node.ocioTo.empty()) {
+        return {};
+    }
+
+    const std::string from = node.ocioInverse ? node.ocioTo : node.ocioFrom;
+    const std::string to = node.ocioInverse ? node.ocioFrom : node.ocioTo;
+    const std::string config = ocioConfigOf(_colorManagement);
+
+    return bakedLutData("ocio|" + config + "|" + from + "|" + to, [&](std::string& error) {
+        return ocioBakeColorSpace(config, from, to, 65, error);
+    }).error;
+}
+
+
+const GPU::Image* Compositor::cmdApplyColorTransform(VkCommandBuffer commandBuffer, const GPU::Image* source, uint32_t width, uint32_t height, const core::ColorTransformSpec& spec)
+{
+    // The same space and gamma, nothing to map: the picture keeps its values.
+    if (spec.from.space == spec.to.space && spec.from.gamma == spec.to.gamma && !spec.toneMapping && spec.gamut == core::GamutMapping::None) {
+        return source;
+    }
+
+    float matrix[9];
+
+    if (!colorTransformMatrix(spec.from.space, spec.to.space, matrix)) {
+        // An unknown color space: the picture keeps its values.
+        return source;
+    }
+
+    const VkDescriptorSet set = allocateSet(_transformSetLayout);
+
+    if (!set) {
+        return source;
+    }
+
+    GPU::Image* target = passTarget(width, height);
+
+    const VkDescriptorImageInfo imageInfo = { _sampler, source->imageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+    const VkWriteDescriptorSet write = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &imageInfo, nullptr, nullptr };
+    vkUpdateDescriptorSets(_device.device(), 1, &write, 0, nullptr);
+
+    ColorTransformParameters parameters = {};
+
+    parameters.m00 = matrix[0];
+    parameters.m01 = matrix[1];
+    parameters.m02 = matrix[2];
+    parameters.m10 = matrix[3];
+    parameters.m11 = matrix[4];
+    parameters.m12 = matrix[5];
+    parameters.m20 = matrix[6];
+    parameters.m21 = matrix[7];
+    parameters.m22 = matrix[8];
+    parameters.sourceCurve = (float)(int)spec.from.gamma;
+    parameters.destCurve = (float)(int)spec.to.gamma;
+    colorLuma(spec.from.space, parameters.sourceLuma);
+    colorLuma(spec.to.space, parameters.destLuma);
+    parameters.toneMapping = spec.toneMapping ? 1.f : 0.f;
+    parameters.toneInputNits = spec.toneInputNits;
+    parameters.toneOutputNits = spec.toneOutputNits;
+    parameters.gamutMode = (float)(int)spec.gamut;
+
+    cmdBeginPass(commandBuffer, target, false);
+
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, _transformPipeline);
+    vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, _transformPipelineLayout, 0, 1, &set, 0, nullptr);
+    vkCmdPushConstants(commandBuffer, _transformPipelineLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(parameters), &parameters);
+    vkCmdDraw(commandBuffer, 4, 1, 0, 0);
+
+    cmdEndPass(commandBuffer, target);
+
+    return target;
 }
 
 

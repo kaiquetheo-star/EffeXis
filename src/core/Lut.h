@@ -91,6 +91,12 @@ namespace core
         // The .cube applied by the node; empty for the adjustment alone.
         std::string lut;
 
+        // An OpenColorIO color space transform (OB-COLOR-009e): from a space of
+        // the config to another, both empty for none. inverse swaps them.
+        std::string ocioFrom;
+        std::string ocioTo;
+        bool ocioInverse = false;
+
         std::vector<AnimatedValue> adjustment;
     };
 

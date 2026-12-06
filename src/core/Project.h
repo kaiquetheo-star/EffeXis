@@ -4,6 +4,7 @@
 #include <core/Color.h>
 #include <core/Json.h>
 #include <core/Lut.h>
+#include <core/Ocio.h>
 #include <core/Shaders.h>
 #include <core/Text.h>
 #include <core/Time.h>
@@ -64,6 +65,11 @@ namespace core
         // The audio streams of the file (their titles, may be empty): a
         // screen recording has the computer sound and the microphone.
         std::vector<std::string> audioStreams;
+
+        // The primaries and the transfer the file declares, as FFmpeg names
+        // them (color_primaries, color_trc); empty when it declares none.
+        std::string colorPrimaries;
+        std::string colorTransfer;
 
         std::string name() const;
 
@@ -309,6 +315,9 @@ namespace core
         // LUT and an adjustment, applied to its picture before the effects.
         std::vector<ColorNode> colorNodes;
 
+        // How the picture of the clip enters the color chain (OB-COLOR-009c).
+        ClipColorInput colorInput;
+
         Time end() const { return start + duration; }
 
         // A length of the clip as a length of its media, and back.
@@ -444,8 +453,9 @@ namespace core
     {
     public:
         // Format version written in the project files. Older versions are
-        // upgraded on load, newer ones are rejected.
-        static constexpr int FileVersion = 1;
+        // upgraded on load (before the color management reads as not
+        // managed); newer ones are rejected.
+        static constexpr int FileVersion = 2;
         static constexpr const char* FileExtension = "qep";
 
         Project();
@@ -630,6 +640,36 @@ namespace core
         const std::string& lutFolder() const { return _lutFolder; }
         void setLutFolder(const std::string& folder) { _lutFolder = folder; }
 
+        // The color management of the project (OB-COLOR-009): managed or not,
+        // and the space and gamma of the timeline, of the output and of the
+        // display.
+        const ColorManagement& colorManagement() const { return _colorManagement; }
+        void setColorManagement(const ColorManagement& management) { _colorManagement = management; }
+
+        // The ACES mode: the IDT of a clip (an OCIO color space).
+        std::string clipAcesInput(const Clip& clip) const
+        {
+            if (clip.colorInput.mode == ColorInputMode::Manual && !clip.colorInput.acesSpace.empty()) {
+                return clip.colorInput.acesSpace;
+            }
+
+            if (clip.colorInput.mode == ColorInputMode::Media && clip.kind == ClipKind::Media) {
+                if (const MediaItem* item = findMedia(clip.mediaId)) {
+                    return acesInputFromMedia(_colorManagement, item->colorPrimaries, item->colorTransfer);
+                }
+            }
+
+            return _colorManagement.acesInput;
+        }
+
+        // The entry of a clip in the color chain (OB-COLOR-009c): the space
+        // and gamma its mode and its media give it.
+        ColorSpaceGamma clipColorInput(const Clip& clip) const
+        {
+            const MediaItem* item = (clip.kind == ClipKind::Media) ? findMedia(clip.mediaId) : nullptr;
+            return resolveClipInput(_colorManagement, clip.colorInput, item ? item->colorPrimaries : std::string(), item ? item->colorTransfer : std::string());
+        }
+
         // The stills of the gallery (OB-COLOR-007): kept with the project.
         const std::vector<Still>& stills() const { return _stills; }
         Still& addStill(Still still);                       // The id is given here.
@@ -656,6 +696,7 @@ namespace core
         std::vector<Id> _sequenceOrder;
         LutInterpolation _lutInterpolation = LutInterpolation::Tetrahedral;
         std::string _lutFolder;
+        ColorManagement _colorManagement;
         std::vector<Still> _stills;
     };
 

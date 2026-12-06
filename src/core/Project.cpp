@@ -391,6 +391,12 @@ Json colorNodesToJson(const std::vector<ColorNode>& nodes)
             entry["lut"] = node.lut;
         }
 
+        if (!node.ocioFrom.empty() && !node.ocioTo.empty()) {
+            entry["ocioFrom"] = node.ocioFrom;
+            entry["ocioTo"] = node.ocioTo;
+            entry["ocioInverse"] = node.ocioInverse;
+        }
+
         Json adjustment = Json::array();
 
         for (const AnimatedValue& value : node.adjustment) {
@@ -413,6 +419,9 @@ std::vector<ColorNode> colorNodesFromJson(const Json& json)
         ColorNode node = makeColorNode();
         node.enabled = entry["enabled"].toBool(true);
         node.lut = entry["lut"].toString();
+        node.ocioFrom = entry["ocioFrom"].toString();
+        node.ocioTo = entry["ocioTo"].toString();
+        node.ocioInverse = entry["ocioInverse"].toBool();
 
         const std::vector<Json> adjustment = entry["adjustment"].items();
 
@@ -577,6 +586,18 @@ Json clipToJson(const Clip& clip)
         json["colorNodes"] = colorNodesToJson(clip.colorNodes);
     }
 
+    // The entry of the clip in the color chain (OB-COLOR-009c): only when it
+    // does not follow the project.
+    if (clip.colorInput.mode != ColorInputMode::Project) {
+        json["colorInput"] = colorInputModeName(clip.colorInput.mode);
+        json["colorInputSpace"] = colorSpaceName(clip.colorInput.manual.space);
+        json["colorInputGamma"] = colorGammaName(clip.colorInput.manual.gamma);
+
+        if (!clip.colorInput.acesSpace.empty()) {
+            json["colorInputAces"] = clip.colorInput.acesSpace;
+        }
+    }
+
     if (!clip.effects.empty()) {
         json["effects"] = slotsToJson(clip.effects);
     }
@@ -671,6 +692,10 @@ Clip clipFromJson(const Json& json)
 
     clip.videoEffects = videoEffectsFromJson(json["videoEffects"]);
     clip.colorNodes = colorNodesFromJson(json["colorNodes"]);
+    clip.colorInput.mode = colorInputModeFromName(json["colorInput"].toString());
+    clip.colorInput.manual.space = colorSpaceFromName(json["colorInputSpace"].toString());
+    clip.colorInput.manual.gamma = colorGammaFromName(json["colorInputGamma"].toString());
+    clip.colorInput.acesSpace = json["colorInputAces"].toString();
     clip.effects = slotsFromJson(json["effects"]);
 
     const Json& transition = json["transitionIn"];
@@ -2472,6 +2497,14 @@ Json Project::toJson(const std::filesystem::path& projectDir) const
             entry["folder"] = item.folder;
         }
 
+        if (!item.colorPrimaries.empty()) {
+            entry["colorPrimaries"] = item.colorPrimaries;
+        }
+
+        if (!item.colorTransfer.empty()) {
+            entry["colorTransfer"] = item.colorTransfer;
+        }
+
         media.push_back(entry);
     }
 
@@ -2512,6 +2545,45 @@ Json Project::toJson(const std::filesystem::path& projectDir) const
     json["currentSequence"] = _sequence.id;
 
     json["lutInterpolation"] = (_lutInterpolation == LutInterpolation::Trilinear) ? "trilinear" : "tetrahedral";
+
+    json["colorScience"] = _colorManagement.aces ? "aces" : (_colorManagement.managed ? "managed" : "unmanaged");
+
+    if (_colorManagement.aces) {
+        json["acesVersion"] = _colorManagement.acesVersion;
+        json["acesCc"] = _colorManagement.acesCc;
+        json["acesInput"] = _colorManagement.acesInput;
+        json["acesDisplay"] = _colorManagement.acesDisplay;
+        json["acesView"] = _colorManagement.acesView;
+        json["acesGamutCompression"] = _colorManagement.acesGamutCompression;
+    }
+
+    if (!_colorManagement.ocioConfig.empty()) {
+        json["ocioConfig"] = _colorManagement.ocioConfig;
+    }
+    json["timelineColorSpace"] = colorSpaceName(_colorManagement.timeline.space);
+    json["timelineGamma"] = colorGammaName(_colorManagement.timeline.gamma);
+    json["outputColorSpace"] = colorSpaceName(_colorManagement.output.space);
+    json["outputGamma"] = colorGammaName(_colorManagement.output.gamma);
+    json["displayColorSpace"] = colorSpaceName(_colorManagement.display.space);
+    json["displayGamma"] = colorGammaName(_colorManagement.display.gamma);
+
+    // The tone and gamut mapping of the output and the output of the render
+    // (OB-COLOR-009d, 009f): written only when they are not the defaults.
+    if (_colorManagement.toneMapping) {
+        json["toneMapping"] = true;
+        json["toneInputNits"] = _colorManagement.toneInputNits;
+        json["toneOutputNits"] = _colorManagement.toneOutputNits;
+    }
+
+    if (_colorManagement.gamut != GamutMapping::None) {
+        json["gamutMapping"] = gamutMappingName(_colorManagement.gamut);
+    }
+
+    if (_colorManagement.renderOverride) {
+        json["renderOverride"] = true;
+        json["renderColorSpace"] = colorSpaceName(_colorManagement.renderOutput.space);
+        json["renderGamma"] = colorGammaName(_colorManagement.renderOutput.gamma);
+    }
 
     if (!_lutFolder.empty()) {
         json["lutFolder"] = _lutFolder;
@@ -2579,6 +2651,8 @@ void Project::fromJson(const Json& json, const std::filesystem::path& projectDir
             item.audioStreams.push_back(stream.toString());
         }
         item.folder = entry["folder"].toString();
+        item.colorPrimaries = entry["colorPrimaries"].toString();
+        item.colorTransfer = entry["colorTransfer"].toString();
         loaded._media.push_back(item);
     }
 
@@ -2655,6 +2729,34 @@ void Project::fromJson(const Json& json, const std::filesystem::path& projectDir
 
     loaded._lutInterpolation = (json["lutInterpolation"].toString() == "trilinear") ? LutInterpolation::Trilinear : LutInterpolation::Tetrahedral;
     loaded._lutFolder = json["lutFolder"].toString();
+
+    // The color management (OB-COLOR-009): a project without the fields reads
+    // as not managed, with the default spaces and gammas.
+    ColorManagement management;
+    const std::string science = json["colorScience"].toString();
+    management.aces = science == "aces";
+    management.managed = science == "managed" || management.aces;
+    management.acesVersion = (json["acesVersion"].toInt(13) == 20) ? 20 : 13;
+    management.acesCc = json["acesCc"].toBool();
+    management.acesInput = json["acesInput"].toString();
+    management.acesDisplay = json["acesDisplay"].toString();
+    management.acesView = json["acesView"].toString();
+    management.acesGamutCompression = json["acesGamutCompression"].toBool();
+    management.ocioConfig = json["ocioConfig"].toString();
+    management.timeline.space = colorSpaceFromName(json["timelineColorSpace"].toString());
+    management.timeline.gamma = colorGammaFromName(json["timelineGamma"].toString());
+    management.output.space = colorSpaceFromName(json["outputColorSpace"].toString());
+    management.output.gamma = colorGammaFromName(json["outputGamma"].toString());
+    management.display.space = colorSpaceFromName(json["displayColorSpace"].toString());
+    management.display.gamma = colorGammaFromName(json["displayGamma"].toString());
+    management.toneMapping = json["toneMapping"].toBool();
+    management.toneInputNits = (float)json["toneInputNits"].toDouble(1000.0);
+    management.toneOutputNits = (float)json["toneOutputNits"].toDouble((double)DiffuseWhiteNits);
+    management.gamut = gamutMappingFromName(json["gamutMapping"].toString());
+    management.renderOverride = json["renderOverride"].toBool();
+    management.renderOutput.space = colorSpaceFromName(json["renderColorSpace"].toString());
+    management.renderOutput.gamma = colorGammaFromName(json["renderGamma"].toString());
+    loaded._colorManagement = management;
 
     for (Sequence& sequence : loadedSequences) {
         // Older files: sequences without ids.

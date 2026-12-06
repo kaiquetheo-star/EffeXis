@@ -5,6 +5,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
 }
 
@@ -99,6 +100,14 @@ ProbeResult probe(const std::filesystem::path& path)
         result.width = (uint32_t)codec->width;
         result.height = (uint32_t)codec->height;
         result.videoCodec = avcodec_get_name(codec->codec_id);
+
+        if (codec->color_primaries != AVCOL_PRI_UNSPECIFIED && codec->color_primaries != AVCOL_PRI_RESERVED) {
+            if (const char* name = av_color_primaries_name(codec->color_primaries)) result.colorPrimaries = name;
+        }
+
+        if (codec->color_trc != AVCOL_TRC_UNSPECIFIED && codec->color_trc != AVCOL_TRC_RESERVED) {
+            if (const char* name = av_color_transfer_name(codec->color_trc)) result.colorTransfer = name;
+        }
 
         AVRational rate = stream->avg_frame_rate;
 

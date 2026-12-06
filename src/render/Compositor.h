@@ -14,6 +14,7 @@
 #include <imgui.h>
 
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
 #include <vector>
@@ -150,6 +151,29 @@ public:
     // gallery, without the grade).
     void setGradeEnabled(bool enabled) { _gradeEnabled = enabled; }
 
+    // The color management of the project (OB-COLOR-009, phase 1): managed or
+    // not, and the space and gamma of the timeline, of the output and of the
+    // display. While not managed, the pictures keep their values.
+    void setColorManagement(const core::ColorManagement& management) { _colorManagement = management; }
+
+    // The entry of a clip in the chain (OB-COLOR-009c): its color space and
+    // gamma, from its mode and what its media declares. Without it every clip
+    // follows the timeline of the project.
+    void setClipInput(std::function<core::ColorSpaceGamma(const core::Clip&)> input) { _clipInput = std::move(input); }
+
+    // The ACES mode: the IDT of a clip (an OCIO color space; empty for the
+    // one of the project).
+    void setClipAcesInput(std::function<std::string(const core::Clip&)> input) { _clipAcesInput = std::move(input); }
+
+    // Why the ACES transform or the OCIO transform of a node cannot be used,
+    // empty when it can.
+    std::string acesError();
+    std::string ocioNodeError(const core::ColorNode& node);
+
+    // The end of the chain: the output of the render, or the display of the
+    // viewer (the compositor made for display).
+    core::ColorSpaceGamma colorTarget() const { return _display ? _colorManagement.display : _colorManagement.renderTarget(); }
+
     // Why a LUT of a node cannot be used (its file's error), empty when it
     // reads. Loads it when it was not yet.
     std::string lutError(const std::string& path);
@@ -187,7 +211,21 @@ private:
     // The picture through a LUT, into a new pass target.
     const GPU::Image* cmdApplyLut(VkCommandBuffer commandBuffer, const LutData& data, const GPU::Image* source, uint32_t width, uint32_t height);
 
+    // The picture through the transform of a color space and gamma: the
+    // source (space and gamma) to the destination (space and gamma), in the
+    // shader of the color space pass.
+    const GPU::Image* cmdApplyColorTransform(VkCommandBuffer commandBuffer, const GPU::Image* source, uint32_t width, uint32_t height, const core::ColorTransformSpec& spec);
+
     const LutData& lutData(const std::string& path);
+
+    // A LUT baked by a function (an OpenColorIO or ACES transform), by key.
+    const LutData& bakedLutData(const std::string& key, const std::function<core::Lut(std::string&)>& bake);
+    void uploadLut(LutData& data);
+
+    // The ACES mode: the IDT of a clip to the working space, and the output
+    // transform to the display.
+    const GPU::Image* cmdApplyAcesInput(VkCommandBuffer commandBuffer, const GPU::Image* source, uint32_t width, uint32_t height, const std::string& input);
+    const GPU::Image* cmdApplyAcesOutput(VkCommandBuffer commandBuffer, const GPU::Image* source, uint32_t width, uint32_t height);
 
     // An image of a size for a pass, free until the next frame.
     GPU::Image* passTarget(uint32_t width, uint32_t height);
@@ -255,8 +293,14 @@ private:
     VkDescriptorSetLayout _lutSetLayout = VK_NULL_HANDLE;
     VkPipelineLayout _lutPipelineLayout = VK_NULL_HANDLE;
     VkPipeline _lutPipeline = VK_NULL_HANDLE;
+    VkDescriptorSetLayout _transformSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout _transformPipelineLayout = VK_NULL_HANDLE;
+    VkPipeline _transformPipeline = VK_NULL_HANDLE;
     core::LutInterpolation _lutInterpolation = core::LutInterpolation::Tetrahedral;
     bool _gradeEnabled = true;
+    core::ColorManagement _colorManagement;
+    std::function<core::ColorSpaceGamma(const core::Clip&)> _clipInput;
+    std::function<std::string(const core::Clip&)> _clipAcesInput;
     std::map<std::string, LutData> _luts;
 
     struct PassTarget
